@@ -243,7 +243,13 @@ static int __init me173x_logger_init(void)
 	pr_info("me173x-logger: USB log gadget up (1d6b:0104)\n");
 	return 0;
 }
-module_init(me173x_logger_init);
+/*
+ * subsys_initcall on purpose: the logger needs nothing but the
+ * printk ring, so it comes up before clk/regulator/cpufreq/SDIO
+ * probing.  If any of that hangs, the USB log tail up to the hang
+ * point is already being streamed and captured on the host.
+ */
+subsys_initcall(me173x_logger_init);
 
 static void __exit me173x_logger_exit(void)
 {

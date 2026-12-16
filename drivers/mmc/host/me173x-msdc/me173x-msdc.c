@@ -514,7 +514,7 @@ static int me173x_combo_pins_setup(struct device *dev)
 
 	me173x_gpio0_base = devm_ioremap(dev, 0x10005000, 0x1000);
 	me173x_gpio1_base = devm_ioremap(dev, 0x1020c000, 0x1000);
-	me173x_peri_base = devm_ioremap(dev, 0x10000000, 0x1000);
+	me173x_peri_base = devm_ioremap(dev, 0x10000000, 0x4000);
 	if (!me173x_gpio0_base || !me173x_gpio1_base || !me173x_peri_base) {
 		dev_err(dev, "combo gpio ioremap failed\n");
 		return -ENOMEM;
@@ -605,14 +605,51 @@ static void me173x_combo_power_on(void)
 			if ((readl(me173x_gpio0_base + 0xA00 +
 				   (p / 16) * 16) >> (p % 16)) & 1)
 				din |= 1u << (p - 160);
-		pr_err("me173x-msdc-sdio: DIN160-171 mask=0x%x PMU176 din=%u RST225 din=%u PERI_MSDC_SRCSEL=0x%x\n",
+		pr_err("me173x-msdc-sdio: DIN160-171 mask=0x%x PMU176 din=%u RST225 din=%u PERI_MSDC_SRCSEL=0x%x PERI_PDN0_STA=0x%x (MSDC1 gate open=%u)\n",
 		       din,
 		       (readl(me173x_gpio0_base + 0xA00 +
 			      (176 / 16) * 16) >> (176 % 16)) & 1,
 		       (readl(me173x_gpio0_base + 0xA00 +
 			      (225 / 16) * 16) >> (225 % 16)) & 1,
-		       readl(me173x_peri_base + 0xC));
+		       readl(me173x_peri_base + 0xC),
+		       readl(me173x_peri_base + 0x3018),
+		       (readl(me173x_peri_base + 0x3018) >> 14) & 1);
 	}
+}
+
+/* DIN sampler: runs while the LK stack probes the card, counting
+ * level transitions on pins 160..171 (one DIN register, index 10).
+ * The MSDC1 CLK pad identifies itself by toggling during commands.
+ */
+static unsigned int me173x_samp_trans[12];
+static unsigned long me173x_samp_high[12];
+static unsigned long me173x_samp_total;
+
+static int me173x_din_sampler(void *data)
+{
+	u32 prev = 0;
+	bool first = true;
+
+	while (!kthread_should_stop()) {
+		u32 w = readl(me173x_gpio0_base + 0xA00 + 10 * 16);
+		int b;
+
+		if (first) {
+			prev = w;
+			first = false;
+		}
+		for (b = 0; b < 12; b++) {
+			if ((w >> b) & 1)
+				me173x_samp_high[b]++;
+			if (((w ^ prev) >> b) & 1)
+				me173x_samp_trans[b]++;
+		}
+		me173x_samp_total++;
+		prev = w;
+		udelay(100);
+		cond_resched();
+	}
+	return 0;
 }
 
 static int me173x_msdc_init_work_sdio(void *data)
@@ -641,7 +678,27 @@ static int me173x_msdc_init_work_sdio(void *data)
 	}
 	pr_err("me173x-msdc-sdio: host1 init ok\n");
 
-	err = mmc_init_card(host, card);
+	{
+		struct task_struct *samp;
+
+		memset(me173x_samp_trans, 0, sizeof(me173x_samp_trans));
+		memset(me173x_samp_high, 0, sizeof(me173x_samp_high));
+		me173x_samp_total = 0;
+		samp = kthread_run(me173x_din_sampler, NULL,
+				   "me173x-din-sample");
+		err = mmc_init_card(host, card);
+		if (!IS_ERR(samp)) {
+			int b;
+
+			kthread_stop(samp);
+			pr_err("me173x-msdc-sdio: DIN sampling during init_card: samples=%lu\n",
+			       me173x_samp_total);
+			for (b = 0; b < 12; b++)
+				pr_err("me173x-msdc-sdio: pin %d transitions=%u high=%lu\n",
+				       160 + b, me173x_samp_trans[b],
+				       me173x_samp_high[b]);
+		}
+	}
 	if (err) {
 		dev_err(&pdev->dev, "mmc_init_card(1) failed %d\n", err);
 		return err;

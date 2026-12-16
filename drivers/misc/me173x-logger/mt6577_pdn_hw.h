@@ -1,4 +1,4 @@
-#ifndef ME173X_LK_PDN_HW_H
-#define ME173X_LK_PDN_HW_H
+#ifndef ME173X_PDN_HW_H
+#define ME173X_PDN_HW_H
 #define APMCUSYS_PDN_CLR0 0x10003010UL
 #endif

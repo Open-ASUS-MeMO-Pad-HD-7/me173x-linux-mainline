@@ -1,5 +1,5 @@
 /** @file
-  Minimal LK event type.  The MSDC driver is serviced by polling in UEFI.
+  Minimal event type for the MSDC stack (polling based).
 **/
 
 #ifndef _LK_COMPAT_EVENT_H_

@@ -1,8 +1,8 @@
 /** @file
-  LK type compatibility mapped onto UEFI types.
+  Stack type compatibility mapped onto kernel types.
 
   UEFI already provides UINT8/UINT16/UINT32/INT8/.../VOID and TRUE/FALSE/NULL;
-  only the legacy LK spellings are added here.
+  only the legacy spellings are added here.
 **/
 
 #ifndef _LK_COMPAT_TYPEDEFS_H_

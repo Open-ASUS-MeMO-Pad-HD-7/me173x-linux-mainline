@@ -1086,7 +1086,7 @@ struct msdc_regs {
     msdc_eco_ver_reg    eco_ver;       /* base+0x104h */
 };
 
-struct lk_scatterlist {
+struct me173x_scatterlist {
     u32 addr;
     u32 len;
 };
@@ -1095,7 +1095,7 @@ struct scatterlist_ex {
     u32 cmd;
     u32 arg;
     u32 sglen;
-    struct lk_scatterlist *sg;
+    struct me173x_scatterlist *sg;
 };
 
 #define DMA_FLAG_NONE       (0x00000000)
@@ -1108,7 +1108,7 @@ struct dma_config {
     u32 xfersz;                  /* xfer size in bytes */
     u32 sglen;                   /* size of scatter list */
     u32 blklen;                  /* block size */
-    struct lk_scatterlist *sg;      /* I/O scatter list */
+    struct me173x_scatterlist *sg;      /* I/O scatter list */
     struct scatterlist_ex *esg;  /* extended I/O scatter list */
     u8  mode;                    /* dma mode        */
     u8  burstsz;                 /* burst size      */

@@ -544,7 +544,7 @@ static int mt_read_fifo (struct mt_ep *endpoint)
         {
             USB_LOG ("count = %d\n", count);
         }
-        #if 0 /* ME173X kernel port: DMA_ADDR needs a physical address (VA==PA in UEFI, not in kernel); RX data is discarded anyway, use the FIFO PIO path below */
+        #if 0 /* DMA_ADDR needs a physical address (VA==PA in UEFI, not in kernel); RX data is discarded anyway, use the FIFO PIO path below */
         if (ep_num != 0)
         {
             __raw_writel (wp, USB_DMA_ADDR (ep_num));

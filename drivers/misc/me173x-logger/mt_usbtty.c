@@ -649,7 +649,7 @@ buf_to_ep (circbuf_t * buf)
       }
 
     {
-          /* ME173X kernel port: recover a lost TX completion.  If the
+          /* recover a lost TX completion.  If the
            * INTRTX edge was lost between read and clear in
            * service_interrupts() (thread preemption widens the window),
            * endpoint->last stays non-zero forever and TX stalls; the

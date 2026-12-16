@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * me173x-logger - early kernel log over USB for ASUS ME173X (MT6589).
+ * me173x-logger - early kernel log over USB for ASUS ME173X (MT8125).
  *
- * This is a kernel port of the proven LK MUSB USB-log stack from
- * Me173xUsbLogLib (UEFI): same MUSB register programming, same PHY
- * sequences, same CDC-ACM descriptors (18d1:deed "USB LOG"), so the
- * host side sees exactly the device it already captures UEFI logs
- * from.  A kthread polls the LK stack and streams /dev/kmsg records
- * (replayed from the oldest buffered record on every host open)
- * into the gadget bulk-IN endpoint.
+ * USB gadget built on direct MUSB register programming: PHY
+ * sequences and CDC-ACM descriptors validated on this hardware,
+ * so the host side sees a familiar log device.  A kthread polls
+ * the gadget and streams printk records (replayed from the oldest
+ * buffered record on every host open) into the bulk-IN endpoint.
  *
- * The mainline musb core is intentionally not used: MT6589 has no
- * mainline clock/PHY drivers, while the LK sequences above are
+ * The mainline musb core is intentionally not used: MT8125 has no
+ * mainline clock/PHY drivers, while these register sequences are
  * proven on this hardware.
  */
 #include <linux/module.h>
@@ -32,7 +30,7 @@
 #include "platform.h"
 #include "usb_flags.h"
 
-/* LK stack entry points (mt_usbtty.c / mt_usbd.c) */
+/* USB stack entry points (mt_usbtty.c / mt_usbd.c) */
 extern int usbdl_init (void);
 extern void usbdl_poll (void);
 extern void mt_usbtty_putc (const char c, int flush);
@@ -57,7 +55,7 @@ volatile u32 me173x_flag_replay;
 
 #define PHY_REG(off)  (ME173X_USBPHY + (off))
 
-/* Register sequences ported from Me173xUsbLogLib (LkUsbLog.c).
+/* MUSB PHY register sequences.
  * Address translation happens in the platform.h __raw_* shims.
  */
 void mt_usb_phy_poweron (void)
@@ -97,7 +95,7 @@ static struct task_struct *me173x_logger_thread;
  * dependency on /dev/kmsg existing (devtmpfs is only mounted in
  * prepare_namespace(), after initcalls).
  */
-struct lk_printk_buffers {
+struct me173x_printk_buffers {
 	char outbuf[2048];
 	char scratchbuf[1024];
 };
@@ -107,17 +105,17 @@ struct lk_printk_buffers {
  * kernel 7.3.8.  Re-verify on every version bump: a mismatch here
  * corrupts the log replay silently.
  */
-struct lk_printk_message {
-	struct lk_printk_buffers *pbufs;
+struct me173x_printk_message {
+	struct me173x_printk_buffers *pbufs;
 	unsigned int outbuf_len;
 	u64 seq;
 	unsigned long dropped;
 };
 
-extern bool printk_get_next_message(struct lk_printk_message *pmsg, u64 seq,
+extern bool printk_get_next_message(struct me173x_printk_message *pmsg, u64 seq,
 				    bool is_extended, bool may_suppress);
 
-static struct lk_printk_buffers lk_pbufs;
+static struct me173x_printk_buffers me173x_pbufs;
 
 static bool me173x_logger_dump_actor(struct dir_context *ctx, const char *name,
 				     int namlen, loff_t pos, u64 ino,
@@ -150,7 +148,7 @@ static void me173x_logger_dump_dev(void)
 
 static int me173x_logger_thread_fn(void *data)
 {
-	struct lk_printk_message pmsg = { .pbufs = &lk_pbufs };
+	struct me173x_printk_message pmsg = { .pbufs = &me173x_pbufs };
 	bool dtr_prev = false;
 	bool configured_reported = false;
 	u64 seq = 0;
@@ -191,7 +189,7 @@ static int me173x_logger_thread_fn(void *data)
 			 * replay far too slow to catch up before a panic.
 			 */
 			for (i = 0; i < pmsg.outbuf_len; i++)
-				mt_usbtty_putc(lk_pbufs.outbuf[i], 0);
+				mt_usbtty_putc(me173x_pbufs.outbuf[i], 0);
 			seq = pmsg.seq + 1;
 		} else {
 			msleep(1);
@@ -222,7 +220,7 @@ static int __init me173x_logger_init(void)
 		pr_warn("me173x-logger: usbdl_init returned %d\n", ret);
 
 	/*
-	 * The controller was already enumerated by UEFI and the LK reset
+	 * The controller was already enumerated by UEFI and the firmware reset
 	 * path keeps DISUSBRESET asserted, so the host never sees a bus
 	 * reset and never re-enumerates (no SET_CONFIGURATION will ever
 	 * arrive for our fresh EP0 state machine).  Drop the pullup
@@ -264,6 +262,6 @@ static void __exit me173x_logger_exit(void)
 }
 module_exit(me173x_logger_exit);
 
-MODULE_DESCRIPTION("ME173X early USB kernel logger (LK MUSB port)");
+MODULE_DESCRIPTION("ME173X early USB kernel logger");
 MODULE_AUTHOR("ME173X mainline");
 MODULE_LICENSE("GPL");

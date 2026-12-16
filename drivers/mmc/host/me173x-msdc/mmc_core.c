@@ -547,7 +547,7 @@ static int mmc_switch_part(u32 part_id)
     u8 cfg;
     u8 *ext_csd;
 
-    card = lk_mmc_get_card(0);
+    card = me173x_mmc_get_card(0);
     host = mmc_get_host(0);
     
     if (!card) 
@@ -568,7 +568,7 @@ static int mmc_switch_part(u32 part_id)
 
         cfg = (cfg & ~0x7) | part;
 
-        err = lk_mmc_switch(host, card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_PART_CFG, cfg);
+        err = me173x_mmc_switch(host, card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_PART_CFG, cfg);
 
         if (err == MMC_ERR_NONE) {
             err = mmc_read_ext_csd(host, card);
@@ -650,7 +650,7 @@ int mmc_addr_trans_tbl_init(void)
     u8 *ext_csd;
     struct mmc_card *card;
 
-    card = lk_mmc_get_card(0);
+    card = me173x_mmc_get_card(0);
 
     if (!card)
         return -1;
@@ -739,7 +739,7 @@ struct mmc_host *mmc_get_host(int id)
     return &sd_host[id];
 }
 
-struct mmc_card *lk_mmc_get_card(int id)
+struct mmc_card *me173x_mmc_get_card(int id)
 {
     return &sd_card[id];
 }
@@ -798,7 +798,7 @@ static u32 mmc_select_voltage(struct mmc_host *host, u32 ocr)
     return ocr;
 }
 
-int lk_mmc_go_idle(struct mmc_host *host)
+int me173x_mmc_go_idle(struct mmc_host *host)
 {
     struct mmc_command cmd;
 
@@ -877,7 +877,7 @@ int mmc_sleep_awake(struct mmc_host *host, struct mmc_card *card, int sleep)
 }
 #endif
 
-int lk_mmc_send_status(struct mmc_host *host, struct mmc_card *card, u32 *status)
+int me173x_mmc_send_status(struct mmc_host *host, struct mmc_card *card, u32 *status)
 {
     int err;
     struct mmc_command cmd;
@@ -1339,7 +1339,7 @@ int mmc_deselect_all_card(struct mmc_host *host)
 }
 #endif
 
-int lk_mmc_select_card(struct mmc_host *host, struct mmc_card *card)
+int me173x_mmc_select_card(struct mmc_host *host, struct mmc_card *card)
 {
     int err;
     struct mmc_command cmd;
@@ -1414,7 +1414,7 @@ out:
 }
 #endif
 
-int lk_mmc_switch(struct mmc_host *host, struct mmc_card *card, 
+int me173x_mmc_switch(struct mmc_host *host, struct mmc_card *card, 
                u8 set, u8 index, u8 value)
 {
     int err;
@@ -1434,7 +1434,7 @@ int lk_mmc_switch(struct mmc_host *host, struct mmc_card *card,
         return err;
 
     do {
-        err = lk_mmc_send_status(host, card, &status);
+        err = me173x_mmc_send_status(host, card, &status);
         if (err) {
             printf("[SD%d] Fail to send status %d\n", host->id, err);
             break;
@@ -1854,7 +1854,7 @@ out:
 }
 
 #ifdef FEATURE_MMC_SDIO
-int lk_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,	
+int me173x_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,	
     unsigned addr, u8 in, u8* out)
 {
     struct mmc_command cmd;
@@ -1893,7 +1893,7 @@ int lk_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,
     return MMC_ERR_NONE;
 }
 
-int lk_mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
+int me173x_mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
 	unsigned addr, int incr_addr, u8 *buf, unsigned blocks, unsigned blksz)
 {
     int err;
@@ -1913,7 +1913,7 @@ int lk_mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
     return err;
 }
 
-static unsigned int lk_mmc_sdio_max_byte_size(struct sdio_func *func)
+static unsigned int me173x_mmc_sdio_max_byte_size(struct sdio_func *func)
 {
 	unsigned mval =	min(func->card->host->max_seg_size,
 			    func->card->host->max_blk_size);
@@ -1922,7 +1922,7 @@ static unsigned int lk_mmc_sdio_max_byte_size(struct sdio_func *func)
 }
 
 /* Split an arbitrarily sized data transfer into several IO_RW_EXTENDED commands. */
-static int lk_mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
+static int me173x_mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
 	unsigned addr, int incr_addr, u8 *buf, unsigned size)
 {
 	unsigned remainder = size;
@@ -1930,7 +1930,7 @@ static int lk_mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
 	int ret;
 
 	/* Do the bulk of the transfer using block mode (if supported). */
-	if (func->card->cccr.multi_block && (size > lk_mmc_sdio_max_byte_size(func))) {
+	if (func->card->cccr.multi_block && (size > me173x_mmc_sdio_max_byte_size(func))) {
 		/* Blocks per command is limited by host count, host transfer
 		 * size (we only use a single sg entry) and the maximum for
 		 * IO_RW_EXTENDED of 511 blocks. */
@@ -1946,7 +1946,7 @@ static int lk_mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
 				blocks = max_blocks;
 			size = blocks * func->cur_blksize;
 
-			ret = lk_mmc_io_rw_extended(func->card, write,
+			ret = me173x_mmc_io_rw_extended(func->card, write,
 				func->num, addr, incr_addr, buf,
 				blocks, func->cur_blksize);
 			if (ret)
@@ -1961,9 +1961,9 @@ static int lk_mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
 
 	/* Write the remainder using byte mode. */
 	while (remainder > 0) {
-		size = min(remainder, lk_mmc_sdio_max_byte_size(func));
+		size = min(remainder, me173x_mmc_sdio_max_byte_size(func));
 
-		ret = lk_mmc_io_rw_extended(func->card, write, func->num, addr,
+		ret = me173x_mmc_io_rw_extended(func->card, write, func->num, addr,
 			 incr_addr, buf, 1, size);
 		if (ret)
 			return ret;
@@ -1976,31 +1976,31 @@ static int lk_mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
 	return 0;
 }
 
-int lk_mmc_sdio_memcpy_fromio(struct sdio_func *func, void *dst,
+int me173x_mmc_sdio_memcpy_fromio(struct sdio_func *func, void *dst,
 	unsigned int addr, int count)
 {
-	return lk_mmc_sdio_io_rw_ext_helper(func, 0, addr, 1, dst, count);
+	return me173x_mmc_sdio_io_rw_ext_helper(func, 0, addr, 1, dst, count);
 }
 
-int lk_mmc_sdio_memcpy_toio(struct sdio_func *func, unsigned int addr,
+int me173x_mmc_sdio_memcpy_toio(struct sdio_func *func, unsigned int addr,
 	void *src, int count)
 {
-	return lk_mmc_sdio_io_rw_ext_helper(func, 1, addr, 1, src, count);
+	return me173x_mmc_sdio_io_rw_ext_helper(func, 1, addr, 1, src, count);
 }
 
-int lk_mmc_sdio_readsb(struct sdio_func *func, void *dst, unsigned int addr,
+int me173x_mmc_sdio_readsb(struct sdio_func *func, void *dst, unsigned int addr,
 	int count)
 {
-	return lk_mmc_sdio_io_rw_ext_helper(func, 0, addr, 0, dst, count);
+	return me173x_mmc_sdio_io_rw_ext_helper(func, 0, addr, 0, dst, count);
 }
 
-int lk_mmc_sdio_writesb(struct sdio_func *func, unsigned int addr, void *src,
+int me173x_mmc_sdio_writesb(struct sdio_func *func, unsigned int addr, void *src,
 	int count)
 {
-	return lk_mmc_sdio_io_rw_ext_helper(func, 1, addr, 0, src, count);
+	return me173x_mmc_sdio_io_rw_ext_helper(func, 1, addr, 0, src, count);
 }
 
-u16 lk_mmc_sdio_readw(struct sdio_func *func, unsigned int addr, int *err_ret)
+u16 me173x_mmc_sdio_readw(struct sdio_func *func, unsigned int addr, int *err_ret)
 {
 	int ret;
 	u16 tmp;
@@ -2008,7 +2008,7 @@ u16 lk_mmc_sdio_readw(struct sdio_func *func, unsigned int addr, int *err_ret)
 	if (err_ret)
 		*err_ret = 0;
 
-	ret = lk_mmc_sdio_memcpy_fromio(func, func->tmpbuf, addr, 2);
+	ret = me173x_mmc_sdio_memcpy_fromio(func, func->tmpbuf, addr, 2);
 	if (ret) {
 		if (err_ret)
 			*err_ret = ret;
@@ -2020,18 +2020,18 @@ u16 lk_mmc_sdio_readw(struct sdio_func *func, unsigned int addr, int *err_ret)
 	return tmp;
 }
 
-void lk_mmc_sdio_writew(struct sdio_func *func, u16 b, unsigned int addr, int *err_ret)
+void me173x_mmc_sdio_writew(struct sdio_func *func, u16 b, unsigned int addr, int *err_ret)
 {
 	int ret;
 
     memcpy(&func->tmpbuf[0], &b, sizeof(u16));
 
-	ret = lk_mmc_sdio_memcpy_toio(func, addr, func->tmpbuf, 2);
+	ret = me173x_mmc_sdio_memcpy_toio(func, addr, func->tmpbuf, 2);
 	if (err_ret)
 		*err_ret = ret;
 }
 
-u32 lk_mmc_sdio_readl(struct sdio_func *func, unsigned int addr, int *err_ret)
+u32 me173x_mmc_sdio_readl(struct sdio_func *func, unsigned int addr, int *err_ret)
 {
 	int ret;
 	u32 tmp;
@@ -2039,7 +2039,7 @@ u32 lk_mmc_sdio_readl(struct sdio_func *func, unsigned int addr, int *err_ret)
 	if (err_ret)
 		*err_ret = 0;
 
-	ret = lk_mmc_sdio_memcpy_fromio(func, func->tmpbuf, addr, 4);
+	ret = me173x_mmc_sdio_memcpy_fromio(func, func->tmpbuf, addr, 4);
 	if (ret) {
 		if (err_ret)
 			*err_ret = ret;
@@ -2051,18 +2051,18 @@ u32 lk_mmc_sdio_readl(struct sdio_func *func, unsigned int addr, int *err_ret)
 	return tmp;
 }
 
-void lk_mmc_sdio_writel(struct sdio_func *func, u32 b, unsigned int addr, int *err_ret)
+void me173x_mmc_sdio_writel(struct sdio_func *func, u32 b, unsigned int addr, int *err_ret)
 {
     int ret;
 
     memcpy(&func->tmpbuf[0], &b, sizeof(u32));
 
-    ret = lk_mmc_sdio_memcpy_toio(func, addr, func->tmpbuf, 4);
+    ret = me173x_mmc_sdio_memcpy_toio(func, addr, func->tmpbuf, 4);
     if (err_ret)
         *err_ret = ret;
 }
 
-unsigned char lk_mmc_sdio_f0_readb(struct sdio_func *func, unsigned int addr,
+unsigned char me173x_mmc_sdio_f0_readb(struct sdio_func *func, unsigned int addr,
 	int *err_ret)
 {
 	int ret;
@@ -2073,7 +2073,7 @@ unsigned char lk_mmc_sdio_f0_readb(struct sdio_func *func, unsigned int addr,
 	if (err_ret)
 		*err_ret = 0;
 
-	ret = lk_mmc_io_rw_direct(func->card, 0, 0, addr, 0, &val);
+	ret = me173x_mmc_io_rw_direct(func->card, 0, 0, addr, 0, &val);
 	if (ret) {
 		if (err_ret)
 			*err_ret = ret;
@@ -2083,7 +2083,7 @@ unsigned char lk_mmc_sdio_f0_readb(struct sdio_func *func, unsigned int addr,
 	return val;
 }
 #if 0
-void lk_mmc_sdio_f0_writeb(struct sdio_func *func, unsigned char b, unsigned int addr,
+void me173x_mmc_sdio_f0_writeb(struct sdio_func *func, unsigned char b, unsigned int addr,
 	int *err_ret)
 {
 	int ret;
@@ -2096,13 +2096,13 @@ void lk_mmc_sdio_f0_writeb(struct sdio_func *func, unsigned char b, unsigned int
 		return;
 	}
 
-	ret = lk_mmc_io_rw_direct(func->card, 1, 0, addr, b, NULL);
+	ret = me173x_mmc_io_rw_direct(func->card, 1, 0, addr, b, NULL);
 	if (err_ret)
 		*err_ret = ret;
 }
 #endif
 
-int lk_mmc_sdio_enable_func(struct sdio_func *func)
+int me173x_mmc_sdio_enable_func(struct sdio_func *func)
 {
 	int ret;
 	unsigned char reg;
@@ -2113,18 +2113,18 @@ int lk_mmc_sdio_enable_func(struct sdio_func *func)
 
 	printf("SDIO: Enabling device ...\n");
 
-	ret = lk_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IOEx, 0, &reg);
+	ret = me173x_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IOEx, 0, &reg);
 	if (ret)
 		goto err;
 
 	reg |= 1 << func->num;
 
-	ret = lk_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IOEx, reg, NULL);
+	ret = me173x_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IOEx, reg, NULL);
 	if (ret)
 		goto err;
 
 	while (1) {
-		ret = lk_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IORx, 0, &reg);
+		ret = me173x_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IORx, 0, &reg);
 		if (ret)
 			goto err;
 		if (reg & (1 << func->num))
@@ -2140,7 +2140,7 @@ err:
 	return ret;
 }
 
-int lk_mmc_sdio_set_block_size(struct sdio_func *func, unsigned blksz)
+int me173x_mmc_sdio_set_block_size(struct sdio_func *func, unsigned blksz)
 {
 	int ret;
 
@@ -2152,12 +2152,12 @@ int lk_mmc_sdio_set_block_size(struct sdio_func *func, unsigned blksz)
 		blksz = min(blksz, 512u);
 	}
 
-	ret = lk_mmc_io_rw_direct(func->card, 1, 0,
+	ret = me173x_mmc_io_rw_direct(func->card, 1, 0,
 		SDIO_FBR_BASE(func->num) + SDIO_FBR_BLKSIZE,
 		blksz & 0xff, NULL);
 	if (ret)
 		return ret;
-	ret = lk_mmc_io_rw_direct(func->card, 1, 0,
+	ret = me173x_mmc_io_rw_direct(func->card, 1, 0,
 		SDIO_FBR_BASE(func->num) + SDIO_FBR_BLKSIZE + 1,
 		(blksz >> 8) & 0xff, NULL);
 	if (ret)
@@ -2166,7 +2166,7 @@ int lk_mmc_sdio_set_block_size(struct sdio_func *func, unsigned blksz)
 	return 0;
 }
 
-int lk_mmc_sdio_disable_func(struct sdio_func *func)
+int me173x_mmc_sdio_disable_func(struct sdio_func *func)
 {
 	int ret;
 	unsigned char reg;
@@ -2176,13 +2176,13 @@ int lk_mmc_sdio_disable_func(struct sdio_func *func)
 
 	printf("SDIO: Disabling device...\n");
 
-	ret = lk_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IOEx, 0, &reg);
+	ret = me173x_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IOEx, 0, &reg);
 	if (ret)
 		goto err;
 
 	reg &= ~(1 << func->num);
 
-	ret = lk_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IOEx, reg, NULL);
+	ret = me173x_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IOEx, reg, NULL);
 	if (ret)
 		goto err;
 
@@ -2195,7 +2195,7 @@ err:
 	return MMC_ERR_FAILED;
 }
 
-static int lk_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
+static int me173x_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
 {
     int ret;
     struct sdio_func_tuple *this, **prev;
@@ -2214,7 +2214,7 @@ static int lk_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
         else
             fn = 0;
 
-        ret = lk_mmc_io_rw_direct(card, 0, 0,
+        ret = me173x_mmc_io_rw_direct(card, 0, 0,
             SDIO_FBR_BASE(fn) + SDIO_FBR_CIS + i, 0, &x);
         if (ret)
             return ret;
@@ -2231,7 +2231,7 @@ static int lk_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
     do {
         unsigned char tpl_code, tpl_link;
 
-        ret = lk_mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_code);
+        ret = me173x_mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_code);
         if (ret)
             break;
 
@@ -2239,7 +2239,7 @@ static int lk_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
         if (tpl_code == 0xff)
             break;
 
-        ret = lk_mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_link);
+        ret = me173x_mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_link);
         if (ret)
             break;
 
@@ -2248,7 +2248,7 @@ static int lk_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
             return -__LINE__;
 
         for (i = 0; i < tpl_link; i++) {
-            ret = lk_mmc_io_rw_direct(card, 0, 0,
+            ret = me173x_mmc_io_rw_direct(card, 0, 0,
                 ptr + i, 0, &this->data[i]);
             if (ret)
                 break;
@@ -2295,12 +2295,12 @@ static int lk_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
     return ret;
 }
 
-int lk_mmc_sdio_read_common_cis(struct mmc_card *card)
+int me173x_mmc_sdio_read_common_cis(struct mmc_card *card)
 {
-	return lk_mmc_sdio_read_cis(card, NULL);
+	return me173x_mmc_sdio_read_cis(card, NULL);
 }
 
-void lk_mmc_sdio_free_common_cis(struct mmc_card *card)
+void me173x_mmc_sdio_free_common_cis(struct mmc_card *card)
 {
     struct sdio_func_tuple *tuple, *victim;
 
@@ -2315,11 +2315,11 @@ void lk_mmc_sdio_free_common_cis(struct mmc_card *card)
     card->tuples = NULL;
 }
 
-int lk_mmc_sdio_read_func_cis(struct sdio_func *func)
+int me173x_mmc_sdio_read_func_cis(struct sdio_func *func)
 {
     int ret;
 
-    ret = lk_mmc_sdio_read_cis(func->card, func);
+    ret = me173x_mmc_sdio_read_cis(func->card, func);
     if (ret)
         return ret;
 
@@ -2335,7 +2335,7 @@ int lk_mmc_sdio_read_func_cis(struct sdio_func *func)
     return 0;
 }
 
-void lk_mmc_sdio_free_func_cis(struct sdio_func *func)
+void me173x_mmc_sdio_free_func_cis(struct sdio_func *func)
 {
     struct sdio_func_tuple *tuple, *victim;
 
@@ -2351,12 +2351,12 @@ void lk_mmc_sdio_free_func_cis(struct sdio_func *func)
 }
 
 
-int lk_mmc_sdio_read_fbr(struct sdio_func *func)
+int me173x_mmc_sdio_read_fbr(struct sdio_func *func)
 {
 	int ret;
 	unsigned char data;
 
-	ret = lk_mmc_io_rw_direct(func->card, 0, 0,
+	ret = me173x_mmc_io_rw_direct(func->card, 0, 0,
 		SDIO_FBR_BASE(func->num) + SDIO_FBR_STD_IF, 0, &data);
 	if (ret)
 		goto out;
@@ -2364,7 +2364,7 @@ int lk_mmc_sdio_read_fbr(struct sdio_func *func)
 	data &= 0x0f;
 
 	if (data == 0x0f) {
-		ret = lk_mmc_io_rw_direct(func->card, 0, 0,
+		ret = me173x_mmc_io_rw_direct(func->card, 0, 0,
 			SDIO_FBR_BASE(func->num) + SDIO_FBR_STD_IF_EXT, 0, &data);
 		if (ret)
 			goto out;
@@ -2376,7 +2376,7 @@ out:
 	return ret;
 }
 
-int lk_mmc_sdio_init_func(struct mmc_card *card, unsigned int fn)
+int me173x_mmc_sdio_init_func(struct mmc_card *card, unsigned int fn)
 {
 	int ret;
 	struct sdio_func *func;
@@ -2390,11 +2390,11 @@ int lk_mmc_sdio_init_func(struct mmc_card *card, unsigned int fn)
     func->card = card;
 	func->num  = fn;
 
-	ret = lk_mmc_sdio_read_fbr(func);
+	ret = me173x_mmc_sdio_read_fbr(func);
 	if (ret)
 		goto fail;
 
-	ret = lk_mmc_sdio_read_func_cis(func);
+	ret = me173x_mmc_sdio_read_func_cis(func);
 	if (ret)
 		goto fail;
 
@@ -2407,7 +2407,7 @@ fail:
 	return ret;
 }
 
-int lk_mmc_sdio_read_cccr(struct mmc_card *card)
+int me173x_mmc_sdio_read_cccr(struct mmc_card *card)
 {
     int ret;
     int cccr_vsn;
@@ -2415,7 +2415,7 @@ int lk_mmc_sdio_read_cccr(struct mmc_card *card)
 
     memset(&card->cccr, 0, sizeof(struct sdio_cccr));
 
-    ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CCCR, 0, &data);
+    ret = me173x_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CCCR, 0, &data);
     if (ret)
         goto out;
 
@@ -2428,7 +2428,7 @@ int lk_mmc_sdio_read_cccr(struct mmc_card *card)
 
     card->cccr.sdio_vsn = (data & 0xf0) >> 4;
 
-    ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CAPS, 0, &data);
+    ret = me173x_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CAPS, 0, &data);
     if (ret)
         goto out;
 
@@ -2442,7 +2442,7 @@ int lk_mmc_sdio_read_cccr(struct mmc_card *card)
         card->cccr.intr_multi_block = 1;
 
     if (cccr_vsn >= SDIO_CCCR_REV_1_10) {
-        ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_POWER, 0, &data);
+        ret = me173x_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_POWER, 0, &data);
         if (ret)
             goto out;
 
@@ -2451,7 +2451,7 @@ int lk_mmc_sdio_read_cccr(struct mmc_card *card)
     }
 
     if (cccr_vsn >= SDIO_CCCR_REV_1_20) {
-        ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_SPEED, 0, &data);
+        ret = me173x_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_SPEED, 0, &data);
         if (ret)
             goto out;
 
@@ -2463,13 +2463,13 @@ out:
     return ret;
 }
 
-int lk_mmc_sdio_proc_pending_irqs(struct mmc_card *card)
+int me173x_mmc_sdio_proc_pending_irqs(struct mmc_card *card)
 {
     int id = card->host->id;
     int i, ret, count;
     unsigned char pending;
 
-    ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_INTx, 0, &pending);
+    ret = me173x_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_INTx, 0, &pending);
     if (ret) {
         printf("[SD%d] error %d reading SDIO_CCCR_INTx\n", id, ret);
         return ret;
@@ -2498,7 +2498,7 @@ int lk_mmc_sdio_proc_pending_irqs(struct mmc_card *card)
     return ret;
 }
 
-static int lk_mmc_sdio_card_irq_get(struct mmc_card *card)
+static int me173x_mmc_sdio_card_irq_get(struct mmc_card *card)
 {
     struct mmc_host *host = card->host;
 
@@ -2507,7 +2507,7 @@ static int lk_mmc_sdio_card_irq_get(struct mmc_card *card)
     return 0;
 }
 
-static int lk_mmc_sdio_card_irq_put(struct mmc_card *card)
+static int me173x_mmc_sdio_card_irq_put(struct mmc_card *card)
 {
     struct mmc_host *host = card->host;
 
@@ -2516,14 +2516,14 @@ static int lk_mmc_sdio_card_irq_put(struct mmc_card *card)
     return 0;
 }
 
-int lk_mmc_sdio_register_irq(struct mmc_card *card, hw_irq_handler_t handler)
+int me173x_mmc_sdio_register_irq(struct mmc_card *card, hw_irq_handler_t handler)
 {
     msdc_register_hwirq(card->host, handler);
 
     return 0;
 }
 
-int lk_mmc_sdio_claim_irq(struct sdio_func *func, sdio_irq_handler_t *handler)
+int me173x_mmc_sdio_claim_irq(struct sdio_func *func, sdio_irq_handler_t *handler)
 {
 	int ret;
 	unsigned char reg;
@@ -2538,7 +2538,7 @@ int lk_mmc_sdio_claim_irq(struct sdio_func *func, sdio_irq_handler_t *handler)
 		return MMC_ERR_FAILED;
 	}
 
-	ret = lk_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IENx, 0, &reg);
+	ret = me173x_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IENx, 0, &reg);
 	if (ret)
 		return ret;
 
@@ -2546,19 +2546,19 @@ int lk_mmc_sdio_claim_irq(struct sdio_func *func, sdio_irq_handler_t *handler)
 
 	reg |= 1; /* Master interrupt enable */
 
-	ret = lk_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IENx, reg, NULL);
+	ret = me173x_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IENx, reg, NULL);
 	if (ret)
 		return ret;
 
 	func->irq_handler = handler;
-	ret = lk_mmc_sdio_card_irq_get(func->card);	
+	ret = me173x_mmc_sdio_card_irq_get(func->card);	
 	if (ret)
 		func->irq_handler = NULL;
 
 	return ret;
 }
 
-int lk_mmc_sdio_release_irq(struct sdio_func *func)
+int me173x_mmc_sdio_release_irq(struct sdio_func *func)
 {
 	int ret;
 	unsigned char reg;
@@ -2570,9 +2570,9 @@ int lk_mmc_sdio_release_irq(struct sdio_func *func)
 
 	if (func->irq_handler) {
 		func->irq_handler = NULL;
-		lk_mmc_sdio_card_irq_put(func->card);
+		me173x_mmc_sdio_card_irq_put(func->card);
     }
-	ret = lk_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IENx, 0, &reg);
+	ret = me173x_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IENx, 0, &reg);
 	if (ret)
 		return ret;
 
@@ -2582,14 +2582,14 @@ int lk_mmc_sdio_release_irq(struct sdio_func *func)
 	if (!(reg & 0xFE))
 		reg = 0;
 
-	ret = lk_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IENx, reg, NULL);
+	ret = me173x_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IENx, reg, NULL);
 	if (ret)
 		return ret;
 
 	return 0;
 }
 
-int lk_mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable)
+int me173x_mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable)
 {
     int ret;
     u8 ctrl;
@@ -2600,7 +2600,7 @@ int lk_mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable)
     if (!card->cccr.intr_multi_block)
         return -1;
 
-    ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CAPS, 0, &ctrl);
+    ret = me173x_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CAPS, 0, &ctrl);
     if (ret)
         return ret;
 
@@ -2610,7 +2610,7 @@ int lk_mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable)
         ctrl &= ~SDIO_CCCR_CAP_E4MI;
     }
 
-    ret = lk_mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_CAPS, ctrl, NULL);
+    ret = me173x_mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_CAPS, ctrl, NULL);
     if (ret)
         return ret;
 
@@ -2619,7 +2619,7 @@ int lk_mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable)
     return 0;
 }
 
-int lk_mmc_sdio_enable_wide(struct mmc_card *card)
+int me173x_mmc_sdio_enable_wide(struct mmc_card *card)
 {
 	int ret;
 	u8 ctrl;
@@ -2630,13 +2630,13 @@ int lk_mmc_sdio_enable_wide(struct mmc_card *card)
 	if (card->cccr.low_speed && !card->cccr.wide_bus)
 		return 0;
 
-	ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_IF, 0, &ctrl);
+	ret = me173x_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_IF, 0, &ctrl);
 	if (ret)
 		return ret;
 
 	ctrl |= SDIO_BUS_WIDTH_4BIT;
 
-	ret = lk_mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_IF, ctrl, NULL);
+	ret = me173x_mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_IF, ctrl, NULL);
 	if (ret)
 		return ret;
 
@@ -2648,7 +2648,7 @@ int lk_mmc_sdio_enable_wide(struct mmc_card *card)
 /*
  * Test if the card supports high-speed mode and, if so, switch to it.
  */
-static int lk_mmc_sdio_enable_hs(struct mmc_card *card)
+static int me173x_mmc_sdio_enable_hs(struct mmc_card *card)
 {
 	int ret;
 	u8 speed;
@@ -2659,13 +2659,13 @@ static int lk_mmc_sdio_enable_hs(struct mmc_card *card)
 	if (!card->cccr.high_speed)
 		return 0;
 
-	ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_SPEED, 0, &speed);
+	ret = me173x_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_SPEED, 0, &speed);
 	if (ret)
 		return ret;
 
 	speed |= SDIO_SPEED_EHS;
 
-	ret = lk_mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_SPEED, speed, NULL);
+	ret = me173x_mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_SPEED, speed, NULL);
 	if (ret)
 		return ret;
 
@@ -2779,7 +2779,7 @@ int mmc_erase_end(struct mmc_card *card, u64 addr)
     return mmc_cmd(card->host, &cmd);
 }
 
-int lk_mmc_erase(struct mmc_card *card, u32 arg)
+int me173x_mmc_erase(struct mmc_card *card, u32 arg)
 {
     int err;
     u32 status;
@@ -2812,7 +2812,7 @@ int lk_mmc_erase(struct mmc_card *card, u32 arg)
 
     if (!err) {
         do {
-            err = lk_mmc_send_status(card->host, card, &status);
+            err = me173x_mmc_send_status(card->host, card, &status);
             if (err) break;
             #if MMC_DEBUG
             mmc_dump_card_status(status);
@@ -2838,7 +2838,7 @@ static int __mmc_do_erase(struct mmc_host *host,struct mmc_card *card,u64 start_
     		printf("[MSDC%d]Set erase end addrees 0x%llx + 0x%llx failed,Err<%d>\n",host->id,start_addr,len,err);
             goto out;
         }
-        if ((err = lk_mmc_erase(card, MMC_ERASE_TRIM))){
+        if ((err = me173x_mmc_erase(card, MMC_ERASE_TRIM))){
             printf("[MSDC%d]Set erase <0x%llx - 0x%llx> failed,Err<%d>\n",host->id,start_addr,start_addr + len,err);
             goto out;        
         }
@@ -2849,7 +2849,7 @@ out:
 int mmc_do_erase(int dev_num,u64 start_addr,u64 len)
 {
 	struct mmc_host *host = mmc_get_host(dev_num);
-	struct mmc_card *card = lk_mmc_get_card(dev_num);
+	struct mmc_card *card = me173x_mmc_get_card(dev_num);
 	struct mmc_erase_part erase_part[EMMC_PART_NUM];
 	u32 s_blknr = 0;
 	u32 e_blknr = 0;
@@ -2930,7 +2930,7 @@ int mmc_tune_timing(struct mmc_host *host, struct mmc_card *card)
     return err;
 }
 
-void lk_mmc_set_clock(struct mmc_host *host, int ddr, unsigned int hz)
+void me173x_mmc_set_clock(struct mmc_host *host, int ddr, unsigned int hz)
 {
     if (hz >= host->f_max) {
         hz = host->f_max;
@@ -2990,7 +2990,7 @@ int mmc_set_blk_count(struct mmc_host *host, u32 blkcnt)
     return err;
 }
 
-int lk_mmc_set_bus_width(struct mmc_host *host, struct mmc_card *card, int width)
+int me173x_mmc_set_bus_width(struct mmc_host *host, struct mmc_card *card, int width)
 {
     int err = MMC_ERR_NONE;
     u32 arg;
@@ -3043,7 +3043,7 @@ int lk_mmc_set_bus_width(struct mmc_host *host, struct mmc_card *card, int width
         if (width == HOST_BUS_WIDTH_1)
             arg = EXT_CSD_BUS_WIDTH_1;
 
-        err = lk_mmc_switch(host, card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_BUS_WIDTH, arg);
+        err = me173x_mmc_switch(host, card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_BUS_WIDTH, arg);
         if (err != MMC_ERR_NONE) {
             printf("[SD%d] Switch to bus width(%d) failed\n", host->id, arg);
             goto out;
@@ -3053,7 +3053,7 @@ int lk_mmc_set_bus_width(struct mmc_host *host, struct mmc_card *card, int width
         } else {
             card->state &= ~MMC_STATE_DDR;
         }
-        lk_mmc_set_clock(host, mmc_card_ddr(card), host->sclk);
+        me173x_mmc_set_clock(host, mmc_card_ddr(card), host->sclk);
 
         msdc_config_bus(host, width);
     } else {
@@ -3073,7 +3073,7 @@ int mmc_set_erase_grp_def(struct mmc_card *card, int enable)
     if (card->csd.mmca_vsn < CSD_SPEC_VER_4)
         goto out;
 
-    err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+    err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
         EXT_CSD_ERASE_GRP_DEF, EXT_CSD_ERASE_GRP_DEF_EN & enable);
 
 out:
@@ -3103,7 +3103,7 @@ int mmc_set_gp_size(struct mmc_card *card, u8 id, u32 size)
     for (i = 0; i < 3; i++) {
         arg  = (u8)(size & 0xFF);
         size = size >> 8;
-        err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+        err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
             gp[id] + i, arg);
         if (err)
             goto out;
@@ -3133,7 +3133,7 @@ int mmc_set_enh_size(struct mmc_card *card, u32 size)
     for (i = 0; i < 3; i++) {
         arg  = (u8)(size & 0xFF);
         size = size >> 8;
-        err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+        err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
             EXT_CSD_ENH_SIZE_MULT + i, arg);
         if (err)
             goto out;
@@ -3162,7 +3162,7 @@ int mmc_set_enh_start_addr(struct mmc_card *card, u32 addr)
     for (i = 0; i < 4; i++) {
         arg  = (u8)(addr & 0xFF);
         addr = addr >> 8;
-        err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+        err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
             EXT_CSD_ENH_START_ADDR + i, arg);
         if (err)
             goto out;
@@ -3185,7 +3185,7 @@ int mmc_set_boot_bus(struct mmc_card *card, u8 rst_bwidth, u8 mode, u8 bwidth)
 
     arg = mode | rst_bwidth | bwidth;
 
-    err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+    err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
         EXT_CSD_BOOT_BUS_WIDTH, arg);
 
 out:
@@ -3202,7 +3202,7 @@ int mmc_set_part_config(struct mmc_card *card, u8 cfg)
     if (card->csd.mmca_vsn < CSD_SPEC_VER_4)
         goto out;
 
-    err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+    err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
         EXT_CSD_PART_CFG, cfg);
 
 out:
@@ -3224,7 +3224,7 @@ int mmc_set_part_attr(struct mmc_card *card, u8 attr)
         goto out;
     }
 
-    err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+    err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
         EXT_CSD_PART_ATTR, attr);
 
 out:
@@ -3241,7 +3241,7 @@ int mmc_set_part_compl(struct mmc_card *card)
     if (card->csd.mmca_vsn < CSD_SPEC_VER_4)
         goto out;
 
-    err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+    err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
         EXT_CSD_PART_SET_COMPL, EXT_CSD_PART_SET_COMPL_BIT);
 
 out:
@@ -3260,7 +3260,7 @@ int mmc_set_reset_func(struct mmc_card *card, u8 enable)
         goto out;
 
     if (ext_csd[EXT_CSD_RST_N_FUNC] == 0) {
-        err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+        err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
             EXT_CSD_RST_N_FUNC, enable);
     }
 out:
@@ -3373,7 +3373,7 @@ int mmc_set_boot_prot(struct mmc_card *card, u8 prot)
     if (card->csd.mmca_vsn < CSD_SPEC_VER_4)
         goto out;
 
-    err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+    err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
         EXT_CSD_BOOT_CONFIG_PROT, prot);
 
 out:
@@ -3391,7 +3391,7 @@ int mmc_set_boot_wp(struct mmc_card *card, u8 wp)
     if (card->csd.mmca_vsn < CSD_SPEC_VER_4)
         goto out;
 
-    err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+    err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
         EXT_CSD_BOOT_WP, wp);
 
 out:
@@ -3409,7 +3409,7 @@ int mmc_set_user_wp(struct mmc_card *card, u8 wp)
     if (card->csd.mmca_vsn < CSD_SPEC_VER_4)
         goto out;
 
-    err = lk_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
+    err = me173x_mmc_switch(card->host, card, EXT_CSD_CMD_SET_NORMAL, 
         EXT_CSD_USR_WP, wp);
 
 out:
@@ -3436,7 +3436,7 @@ int mmc_dev_bread(struct mmc_card *card, unsigned long blknr, u32 blkcnt, u8 *ds
             err = msdc_tune_bread(host, (u8 *)dst, src, blkcnt);
             #endif
             if (err && (host->sclk > (host->f_max >> 4)))
-                lk_mmc_set_clock(host, mmc_card_ddr(card), host->sclk >> 1);            
+                me173x_mmc_set_clock(host, mmc_card_ddr(card), host->sclk >> 1);            
         }
         mmc_prof_stop();
         if (err == MMC_ERR_NONE) {
@@ -3476,11 +3476,11 @@ static int mmc_dev_bwrite(struct mmc_card *card, unsigned long blknr, u32 blkcnt
             err = msdc_tune_bwrite(host, dst, (u8 *)src, blkcnt);
             #endif
             if (err && (host->sclk > (host->f_max >> 4)))
-                lk_mmc_set_clock(host, mmc_card_ddr(card), host->sclk >> 1);            
+                me173x_mmc_set_clock(host, mmc_card_ddr(card), host->sclk >> 1);            
         }
         if (err == MMC_ERR_NONE) {
             do {
-                err = lk_mmc_send_status(host, card, &status);
+                err = me173x_mmc_send_status(host, card, &status);
                 if (err) {
                     printf("[SD%d] Fail to send status %d\n", host->id, err);
                     break;
@@ -3508,7 +3508,7 @@ static int mmc_dev_bwrite(struct mmc_card *card, unsigned long blknr, u32 blkcnt
 int mmc_block_read(int dev_num, unsigned long blknr, u32 blkcnt, unsigned long *dst)
 {
     struct mmc_host *host = mmc_get_host(dev_num);
-    struct mmc_card *card = lk_mmc_get_card(dev_num);
+    struct mmc_card *card = me173x_mmc_get_card(dev_num);
     u32 blksz    = host->blklen;
     u32 maxblks  = host->max_phys_segs;
     u32 xfercnt  = blkcnt / maxblks;
@@ -3545,7 +3545,7 @@ int mmc_block_read(int dev_num, unsigned long blknr, u32 blkcnt, unsigned long *
 int mmc_block_write(int dev_num, unsigned long blknr, u32 blkcnt, unsigned long *src)
 {
     struct mmc_host *host = mmc_get_host(dev_num);
-    struct mmc_card *card = lk_mmc_get_card(dev_num);
+    struct mmc_card *card = me173x_mmc_get_card(dev_num);
     u32 blksz    = host->blklen;
     u32 maxblks  = host->max_phys_segs;
     u32 xfercnt  = blkcnt / maxblks;
@@ -3624,7 +3624,7 @@ int mmc_init_mem_card(struct mmc_host *host, struct mmc_card *card, u32 ocr)
         goto out;
     }
 
-    lk_mmc_go_idle(host);
+    me173x_mmc_go_idle(host);
 
     /* send interface condition */
     if (mmc_card_sd(card))
@@ -3703,7 +3703,7 @@ int mmc_init_mem_card(struct mmc_host *host, struct mmc_card *card, u32 ocr)
     mmc_decode_cid(card);
     
     /* select this card */
-    err = lk_mmc_select_card(host, card);
+    err = me173x_mmc_select_card(host, card);
     if (err != MMC_ERR_NONE) {
         printf("[SD%d] Fail in select card cmd\n", id);
         goto out;
@@ -3761,7 +3761,7 @@ int mmc_init_mem_card(struct mmc_host *host, struct mmc_card *card, u32 ocr)
         }
 
         /* set bus width */
-        lk_mmc_set_bus_width(host, card, HOST_BUS_WIDTH_4); 
+        me173x_mmc_set_bus_width(host, card, HOST_BUS_WIDTH_4); 
 
         /* compute bus speed. */
         card->maxhz = (unsigned int)-1;
@@ -3782,7 +3782,7 @@ int mmc_init_mem_card(struct mmc_host *host, struct mmc_card *card, u32 ocr)
 
         /* activate high speed (if supported) */
         if ((card->ext_csd.hs_max_dtr != 0) && (host->caps & MMC_CAP_MMC_HIGHSPEED)) {
-            err = lk_mmc_switch(host, card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_HS_TIMING, 1);
+            err = me173x_mmc_switch(host, card, EXT_CSD_CMD_SET_NORMAL, EXT_CSD_HS_TIMING, 1);
 
             if (err == MMC_ERR_NONE) {
                 printf("[SD%d] Switch to High-Speed mode!\n", host->id);
@@ -3791,7 +3791,7 @@ int mmc_init_mem_card(struct mmc_host *host, struct mmc_card *card, u32 ocr)
         }
 
         /* set bus width */
-        lk_mmc_set_bus_width(host, card, HOST_BUS_WIDTH_8);
+        me173x_mmc_set_bus_width(host, card, HOST_BUS_WIDTH_8);
 
         /* compute bus speed. */
         card->maxhz = (unsigned int)-1;
@@ -3878,28 +3878,28 @@ int mmc_init_sdio_card(struct mmc_host *host, struct mmc_card *card, u32 ocr)
         goto out;
     }
 
-    err = lk_mmc_select_card(host, card);
+    err = me173x_mmc_select_card(host, card);
     if (err != MMC_ERR_NONE) {
         printf("[SD%d] Fail in select card\n", id);
         goto out;        
     }
 
     /* read the common registers */
-    err = lk_mmc_sdio_read_cccr(card);
+    err = me173x_mmc_sdio_read_cccr(card);
     if (err != MMC_ERR_NONE) {
         printf("[SD%d] Fail in reading the common register\n", id);
         goto out;        
     }
 
     /* read the common CIS tuples */
-    err = lk_mmc_sdio_read_common_cis(card);
+    err = me173x_mmc_sdio_read_common_cis(card);
     if (err != MMC_ERR_NONE) {
         printf("[SD%d] Fail in reading the common CIS\n", id);
         goto out;        
     }
 
     /* switch to high speed mode */
-    err = lk_mmc_sdio_enable_hs(card);
+    err = me173x_mmc_sdio_enable_hs(card);
     if (err != MMC_ERR_NONE) {
         printf("[SD%d] Fail in enable SDIO HS\n", id);
         goto out;        
@@ -3915,17 +3915,17 @@ int mmc_init_sdio_card(struct mmc_host *host, struct mmc_card *card, u32 ocr)
 		 * high-speed, but it seems that 50 MHz is
 		 * mandatory.
 		 */
-		lk_mmc_set_clock(host, mmc_card_ddr(card), 50000000);
+		me173x_mmc_set_clock(host, mmc_card_ddr(card), 50000000);
 	} else {
-		lk_mmc_set_clock(host, mmc_card_ddr(card), card->cis.max_dtr);
+		me173x_mmc_set_clock(host, mmc_card_ddr(card), card->cis.max_dtr);
 	}
 
     /* switch to wider bus (if supported) */
-    err = lk_mmc_sdio_enable_wide(card);
+    err = me173x_mmc_sdio_enable_wide(card);
 
     /* initialize (but don't add) all present function */
     for (i = 0;i < (int)card->sdio_funcs;i++) {
-        err = lk_mmc_sdio_init_func(card, i + 1);
+        err = me173x_mmc_sdio_init_func(card, i + 1);
         if (err)
             goto out;
     }
@@ -4004,7 +4004,7 @@ int mmc_init_card(struct mmc_host *host, struct mmc_card *card)
     mmc_card_set_host(card, host);
     mmc_card_set_unknown(card);
 
-    lk_mmc_go_idle(host);
+    me173x_mmc_go_idle(host);
 
     /* send interface condition */
     mmc_send_if_cond(host, host->ocr_avail);
@@ -4041,7 +4041,7 @@ int mmc_init_card(struct mmc_host *host, struct mmc_card *card)
         goto out;
 
     /* change clock */
-    lk_mmc_set_clock(host, mmc_card_ddr(card), card->maxhz);
+    me173x_mmc_set_clock(host, mmc_card_ddr(card), card->maxhz);
     /* 2012-02-25 lookup the ETT table */
     //msdc_ett_offline_to_ub(host, card);
     

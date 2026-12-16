@@ -59,7 +59,7 @@
 
 #define I2C_TIMEOUT_TH                      200     // i2c wait for response timeout value, 200ms
 
-#define I2CTAG                "[I2C][LK] "
+#define I2CTAG                "[I2C] "
 //#define I2CLOG(fmt, arg...)   dprintf(ALWAYS,I2CTAG "%5d: "fmt, __LINE__, ##arg)
 #define I2CLOG(fmt, arg...)   dprintf(INFO,I2CTAG fmt, ##arg)
 #define I2CMSG(fmt, arg...)   dprintf(SPEW,fmt, ##arg)

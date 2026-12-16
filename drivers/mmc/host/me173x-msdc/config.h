@@ -1,5 +1,5 @@
 /** @file
-  LK compatibility environment for the ported MT6589 MSDC stack.
+  Compatibility environment for the MT8125 MSDC stack.
   Kernel version: EDK2 library includes replaced by the Uefi.h shim;
   string/memory functions come from the kernel directly.
 **/

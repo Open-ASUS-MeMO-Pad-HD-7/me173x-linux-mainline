@@ -1,12 +1,12 @@
-#ifndef ME173X_LK_PLATFORM_H
-#define ME173X_LK_PLATFORM_H
+#ifndef ME173X_PLATFORM_H
+#define ME173X_PLATFORM_H
 
 /*
- * Kernel shim for the LK USB stack ported from Me173xUsbLogLib.
- * LK code calls __raw_readb/__raw_writeb with absolute register
- * addresses based at 0x11200000; translate them into the ioremap()ed
- * window in me173x_musb_io.  Plain volatile dereferences match the
- * LK/MMIO semantics the original stack was written against.
+ * Kernel shim for the USB stack: stack code calls
+ * __raw_readb/__raw_writeb with absolute register addresses based
+ * at 0x11200000; translate them into the ioremap()ed window in
+ * me173x_musb_io.  Plain volatile dereferences match the MMIO
+ * semantics the stack was written against.
  */
 #include <linux/types.h>
 #include <linux/io.h>
@@ -35,32 +35,32 @@ extern void __iomem *me173x_musb_io;
 static inline ulong get_timer (ulong base) { (void)base; return 0; }
 static inline void thread_sleep (unsigned int ms) { mdelay (ms); }
 
-static inline u8 lk_readb (unsigned long a)
+static inline u8 me173x_readb (unsigned long a)
 {
 	return *(volatile u8 *)(me173x_musb_io + (a - 0x11200000UL));
 }
 
-static inline u16 lk_readw (unsigned long a)
+static inline u16 me173x_readw (unsigned long a)
 {
 	return *(volatile u16 *)(me173x_musb_io + (a - 0x11200000UL));
 }
 
-static inline u32 lk_readl (unsigned long a)
+static inline u32 me173x_readl (unsigned long a)
 {
 	return *(volatile u32 *)(me173x_musb_io + (a - 0x11200000UL));
 }
 
-static inline void lk_writeb (u8 v, unsigned long a)
+static inline void me173x_writeb (u8 v, unsigned long a)
 {
 	*(volatile u8 *)(me173x_musb_io + (a - 0x11200000UL)) = v;
 }
 
-static inline void lk_writew (u16 v, unsigned long a)
+static inline void me173x_writew (u16 v, unsigned long a)
 {
 	*(volatile u16 *)(me173x_musb_io + (a - 0x11200000UL)) = v;
 }
 
-static inline void lk_writel (u32 v, unsigned long a)
+static inline void me173x_writel (u32 v, unsigned long a)
 {
 	*(volatile u32 *)(me173x_musb_io + (a - 0x11200000UL)) = v;
 }
@@ -72,12 +72,12 @@ static inline void lk_writel (u32 v, unsigned long a)
 #undef __raw_writew
 #undef __raw_writel
 
-#define __raw_readb(a)   lk_readb ((unsigned long)(a))
-#define __raw_readw(a)   lk_readw ((unsigned long)(a))
-#define __raw_readl(a)   lk_readl ((unsigned long)(a))
-#define __raw_writeb(v,a) lk_writeb ((u8)(v), (unsigned long)(a))
-#define __raw_writew(v,a) lk_writew ((u16)(v), (unsigned long)(a))
-#define __raw_writel(v,a) lk_writel ((u32)(v), (unsigned long)(a))
+#define __raw_readb(a)   me173x_readb ((unsigned long)(a))
+#define __raw_readw(a)   me173x_readw ((unsigned long)(a))
+#define __raw_readl(a)   me173x_readl ((unsigned long)(a))
+#define __raw_writeb(v,a) me173x_writeb ((u8)(v), (unsigned long)(a))
+#define __raw_writew(v,a) me173x_writew ((u16)(v), (unsigned long)(a))
+#define __raw_writel(v,a) me173x_writel ((u32)(v), (unsigned long)(a))
 
 #define INREG16(a)  __raw_readw (a)
 #define OUTREG16(a,v) __raw_writew (v, a)
@@ -86,4 +86,4 @@ void mt_usb_phy_poweron (void);
 void mt_usb_phy_savecurrent (void);
 void mt_usb_phy_recover (void);
 
-#endif /* ME173X_LK_PLATFORM_H */
+#endif /* ME173X_PLATFORM_H */

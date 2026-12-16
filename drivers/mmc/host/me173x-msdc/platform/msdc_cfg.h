@@ -51,7 +51,7 @@
 #ifdef FPGA_PLATFORM
 #define MSDC_USE_DMA_MODE       (1)
 #else
-#define MSDC_USE_DMA_MODE       (1) /* ME173X kernel port: DMA (PIO FIFO drain loses data in threaded kernel) */
+#define MSDC_USE_DMA_MODE       (1) /* DMA (PIO FIFO drain loses data in threaded kernel) */
 #endif
 
 

@@ -4,7 +4,7 @@
 #define CONFIG_CFB_CONSOLE 
 #define CFB_CONSOLE_ON
 
-#define CONFIG_SYS_PROMPT               "LK> "
+#define CONFIG_SYS_PROMPT               "ME173X> "
 #define CONFIG_SYS_CBSIZE               256  		 /* Console I/O Buffer Size */
 
 /* Print Buffer Size */

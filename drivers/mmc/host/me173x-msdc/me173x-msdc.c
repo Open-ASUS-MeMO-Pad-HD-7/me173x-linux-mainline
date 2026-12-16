@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * me173x-msdc - MT6589 MSDC0 eMMC host driver for ASUS ME173X.
+ * me173x-msdc - MT8125 MSDC0 eMMC host driver for ASUS ME173X.
  *
- * Kernel port of the proven LK MSDC stack from Me173xMsdcDxe (UEFI):
- * same register programming, clock setup and card initialisation.
+ * Direct register-level MSDC host driver: register programming,
+ * clock setup and card initialisation validated on hardware.
  * The host is exposed as a plain block device ("mmcblk0") covering
  * the PMT USRDATA partition, so the kernel's MBR partition scan
  * finds the FAT boot partition and the ext4 rootfs inside it.
@@ -33,20 +33,20 @@
 #include "mt_partition.h"
 
 /*
- * LK stack headers.  These define their own struct mmc_host /
+ * MSDC stack headers.  These define their own struct mmc_host /
  * mmc_card / mmc_command types; do not include <linux/mmc/*.h> here.
  */
 #include <platform/msdc.h>
 #include <platform/mmc_core.h>
 
-/* LK environment functions (implemented below, as in LkEnv.c). */
+/* Stack environment functions (implemented below). */
 void *malloc(UINTN Size);
 void free(void *p);
 int printf(const char *Fmt, ...);
 void dprintf(int Level, const char *Fmt, ...);
 
 /* ------------------------------------------------------------------ */
-/* LK environment layer (kernel equivalents of LkEnv.c)                */
+/* Stack environment layer                                                */
 /* ------------------------------------------------------------------ */
 
 void *malloc(UINTN Size)
@@ -58,7 +58,7 @@ unsigned long me173x_io_base_va;
 
 static struct me173x_msdc_dev *me173x_dev_single;
 
-int me173x_msdc1_irq = -1; /* virq of MSDC1 (SDIO), used by LK IRQ handler */
+int me173x_msdc1_irq = -1; /* virq of MSDC1 (SDIO), used by the MSDC IRQ handler */
 
 void arch_clean_invalidate_cache_range(void *buf, unsigned long len)
 {
@@ -96,7 +96,7 @@ void free(void *p)
 	kfree(p);
 }
 
-static int lk_vprintf(const char *Fmt, va_list Marker)
+static int me173x_vprintf(const char *Fmt, va_list Marker)
 {
 	char buf[1024];
 	int len;
@@ -108,7 +108,7 @@ static int lk_vprintf(const char *Fmt, va_list Marker)
 }
 
 /*
- * 64-bit division helper for LK code (kernel avoids __aeabi_uldivmod
+ * 64-bit division helper for the MSDC stack code (kernel avoids __aeabi_uldivmod
  * in most code paths; provide it from div64 helpers).
  */
 unsigned long long __aeabi_uldivmod(unsigned long long n,
@@ -140,7 +140,7 @@ int printf(const char *Fmt, ...)
 	int Length;
 
 	va_start(Marker, Fmt);
-	Length = lk_vprintf(Fmt, Marker);
+	Length = me173x_vprintf(Fmt, Marker);
 	va_end(Marker);
 	return Length;
 }
@@ -156,7 +156,7 @@ void dprintf(int Level, const char *Fmt, ...)
 
 	(void)Level;
 	va_start(Marker, Fmt);
-	lk_vprintf(Fmt, Marker);
+	me173x_vprintf(Fmt, Marker);
 	va_end(Marker);
 }
 
@@ -330,7 +330,7 @@ struct me173x_msdc_dev {
 	dma_addr_t bounce_phys;
 	struct mutex lock;	/* serialises host + bounce buffer access */
 	bool is_sdio;		/* MSDC1 SDIO instance (MT6628 combo) */
-	int host_id;		/* LK host index: 0=eMMC, 1=SDIO */
+	int host_id;		/* host index: 0=eMMC, 1=SDIO */
 };
 
 static blk_status_t me173x_msdc_queue_rq(struct blk_mq_hw_ctx *hctx,
@@ -360,7 +360,7 @@ static blk_status_t me173x_msdc_queue_rq(struct blk_mq_hw_ctx *hctx,
 				u32 nblks = chunk / 512;
 				int err;
 
-				/* LK blk_read/write take u32 sectors: never
+				/* blk_read/write take u32 sectors: never
 				 * let data_start + sector wrap on huge cards.
 				 */
 				if ((u64)dev->data_start + sector > U32_MAX) {
@@ -418,7 +418,7 @@ static const struct blk_mq_ops me173x_msdc_mq_ops = {
 };
 
 /*
- * LK host/card initialisation runs in its own thread: a fault there
+ * Host/card initialisation runs in its own thread: a fault there
  * (absolute-address port quirks) must not kill PID 1 during initcalls.
  * The thread failing merely leaves the disk unregistered (rootwait
  * keeps waiting, the USB logger keeps streaming the oops).
@@ -546,9 +546,9 @@ static int me173x_msdc_init_work_sdio(void *data)
 	int err, i;
 
 	host = mmc_get_host(1);
-	card = lk_mmc_get_card(1);
+	card = me173x_mmc_get_card(1);
 	if (!host || !card) {
-		dev_err(&pdev->dev, "LK SDIO host/card not available\n");
+		dev_err(&pdev->dev, "SDIO host/card not available\n");
 		return -ENODEV;
 	}
 	dev->host = host;
@@ -594,9 +594,9 @@ static int me173x_msdc_init_work(void *data)
 	int err;
 
 	host = mmc_get_host(0);
-	card = lk_mmc_get_card(0);
+	card = me173x_mmc_get_card(0);
 	if (!host || !card) {
-		dev_err(&pdev->dev, "LK host/card not available\n");
+		dev_err(&pdev->dev, "host/card not available\n");
 		return -ENODEV;
 	}
 	dev->host = host;
@@ -737,11 +737,11 @@ unsigned long me173x_dma_phys(void *va)
 	return virt_to_phys(va);
 }
 
-extern void lk_msdc_irq_handler(unsigned int irq);
+extern void me173x_msdc_irq_handler(unsigned int irq);
 
 static irqreturn_t me173x_msdc_irq(int irq, void *data)
 {
-	lk_msdc_irq_handler(irq);
+	me173x_msdc_irq_handler(irq);
 	return IRQ_HANDLED;
 }
 
@@ -776,10 +776,10 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 			return err;
 	}
 
-	/* LK code accesses the 0x10000000 I/O window by absolute address;
+	/* Stack code accesses the 0x10000000 I/O window by absolute address;
 	 * map it once and point IO_PHYS-based macros at the VA.
 	 */
-	/* Shared LK I/O window for both MSDC instances: mapped once for
+	/* Shared I/O window for both MSDC instances: mapped once for
 	 * the driver lifetime on purpose (never unmapped; built-in
 	 * driver, devices are never removed).
 	 */
@@ -796,7 +796,7 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 	/*
 	 * Register the MSDC IRQ (SPI 39) so completions are handled the
 	 * Android way instead of leaving the line unhandled (spurious
-	 * storms) while polling.  INTEN is fully masked by LK init, so
+	 * storms) while polling.  INTEN is fully masked by host init, so
 	 * nothing fires until DMA transfers unmask their completion bits.
 	 */
 	{
@@ -879,6 +879,6 @@ static void __exit me173x_msdc_driver_exit(void)
 }
 module_exit(me173x_msdc_driver_exit);
 
-MODULE_DESCRIPTION("ME173X MSDC0 eMMC host driver (LK port)");
+MODULE_DESCRIPTION("ME173X MSDC0 eMMC host driver");
 MODULE_AUTHOR("ME173X mainline");
 MODULE_LICENSE("GPL");

@@ -116,7 +116,7 @@
 /* timeout of usb enumeration to avoid system hang when enum fail */
 #define USB_ENUM_TIMEOUT            (CFG_USB_ENUM_TIMEOUT)
 
-/* Buffers to hold input and output data (per-module copies, as in stock LK) */
+/* Buffers to hold input and output data (per-module copies) */
 #define USBTTY_BUFFER_SIZE 1024
 #define USBTTY_INPUT_BUFFER_SIZE  USBTTY_BUFFER_SIZE
 #define USBTTY_OUTPUT_BUFFER_SIZE USBTTY_BUFFER_SIZE

@@ -1,8 +1,8 @@
-#ifndef ME173X_LK_UEFI_SHIM_H
-#define ME173X_LK_UEFI_SHIM_H
+#ifndef ME173X_UEFI_SHIM_H
+#define ME173X_UEFI_SHIM_H
 
 /*
- * Minimal EDK2-type shim so the LK MSDC sources (written against
+ * Minimal EDK2-type shim so the MSDC sources (written against
  * <Uefi.h> in firmware) compile in the kernel.  Only the type and
  * macro surface those headers actually use is provided.
  */
@@ -13,7 +13,7 @@
 #include <linux/preempt.h>
 #include <asm/io.h>
 
-/* LK cache maintenance entry point (implemented in glue). */
+/* Cache maintenance entry point (implemented in glue). */
 void arch_clean_invalidate_cache_range(void *buf, unsigned long len);
 
 typedef u8 UINT8;
@@ -31,7 +31,7 @@ typedef unsigned long UINTN;
 typedef long INTN;
 typedef unsigned long EFI_STATUS;
 
-/* Kernel glue helpers for LK absolute-address register access. */
+/* Kernel glue helpers for absolute-address register access. */
 unsigned long me173x_msdc_ioremap(unsigned long phys);
 unsigned long me173x_dma_phys(void *va);
 extern unsigned long me173x_io_base_va;
@@ -49,4 +49,4 @@ typedef void *PVOID;
 #define FALSE 0
 #endif
 
-#endif /* ME173X_LK_UEFI_SHIM_H */
+#endif /* ME173X_UEFI_SHIM_H */

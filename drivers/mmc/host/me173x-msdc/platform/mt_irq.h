@@ -1,5 +1,5 @@
 /** @file
-  Minimal IRQ compatibility for the ported MSDC stack (polling in UEFI).
+  Minimal IRQ compatibility for the MSDC stack (polling based).
 **/
 
 #ifndef _LK_COMPAT_MT_IRQ_H_

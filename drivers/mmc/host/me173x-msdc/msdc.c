@@ -69,7 +69,7 @@
 typedef struct {
     int    autocmd;
     struct dma_config  cfg;
-    struct lk_scatterlist sg[MAX_SG_POOL_SZ];
+    struct me173x_scatterlist sg[MAX_SG_POOL_SZ];
     int    alloc_gpd;
     int    alloc_bd;
     int    dsmpl;
@@ -100,7 +100,7 @@ static msdc_priv_t msdc_priv[MSDC_MAX_NUM];
 static gpd_t msdc_gpd_pool[MSDC_MAX_NUM][MAX_GPD_POOL_SZ] __attribute__ ((aligned(32)));
 static bd_t  msdc_bd_pool[MSDC_MAX_NUM][MAX_BD_POOL_SZ] __attribute__ ((aligned(32)));
 static event_t msdc_int_event;
-static volatile u32 g_int_status[MSDC_MAX_NUM]; /* ME173X kernel port: per-host IRQ latch (set by IRQ handler, read by waiter) */
+static volatile u32 g_int_status[MSDC_MAX_NUM]; /* per-host IRQ latch (set by IRQ handler, read by waiter) */
 extern int me173x_msdc1_irq; /* glue: virq of MSDC1 (SDIO), -1 if unused */
 void msdc_dump_card_status(u32 card_status)
 {
@@ -433,13 +433,13 @@ gpd_t *msdc_alloc_gpd(struct mmc_host *host, int num)
     memset(gpd, 0, sizeof(gpd_t) * (num + 1));
 
     ptr = gpd + num - 1;
-    ptr->next = (void*)(uintptr_t)virt_to_phys(gpd + num); /* pointer to null gpd (ME173X kernel port: phys for DMA) */
+    ptr->next = (void*)(uintptr_t)virt_to_phys(gpd + num); /* pointer to null gpd (phys for DMA) */
     
     /* create link-list */
     if (ptr != gpd) {
         do {
             prev = ptr - 1;
-            prev->next = (void*)(uintptr_t)virt_to_phys(ptr); /* ME173X kernel port: phys for DMA */
+            prev->next = (void*)(uintptr_t)virt_to_phys(ptr); /* phys for DMA */
             ptr = prev;
         } while (ptr != gpd);
     }
@@ -469,7 +469,7 @@ bd_t *msdc_alloc_bd(struct mmc_host *host, int num)
     if (ptr != bd) {
         do {
             prev = ptr - 1;
-            prev->next = (void*)(uintptr_t)virt_to_phys(ptr); /* ME173X kernel port: phys for DMA */
+            prev->next = (void*)(uintptr_t)virt_to_phys(ptr); /* phys for DMA */
             prev->eol  = 0;
             ptr = prev;
         } while (ptr != bd);
@@ -487,7 +487,7 @@ void msdc_queue_bd(struct mmc_host *host, gpd_t *gpd, bd_t *bd)
 
     gpd->hwo = 1;
     gpd->bdp = 1;
-    gpd->ptr = (void*)(uintptr_t)virt_to_phys(bd); /* ME173X kernel port: phys for DMA */
+    gpd->ptr = (void*)(uintptr_t)virt_to_phys(bd); /* phys for DMA */
 
     if ((priv->cfg.flags & DMA_FLAG_EN_CHKSUM) == 0) 
         return;
@@ -495,7 +495,7 @@ void msdc_queue_bd(struct mmc_host *host, gpd_t *gpd, bd_t *bd)
     /* calculate and fill bd checksum */
     while (bd) {
         bd->chksum = msdc_cal_checksum((u8*)bd, 16);
-        bd = phys_to_virt((uintptr_t)bd->next); /* ME173X kernel port: next holds phys */
+        bd = phys_to_virt((uintptr_t)bd->next); /* next holds phys */
     }
 }
 
@@ -506,7 +506,7 @@ void msdc_queue_buf(struct mmc_host *host, gpd_t *gpd, u8 *buf)
 
     gpd->hwo = 1;
     gpd->bdp = 0;
-    gpd->ptr = (void*)(uintptr_t)virt_to_phys(buf); /* ME173X kernel port: phys for DMA */
+    gpd->ptr = (void*)(uintptr_t)virt_to_phys(buf); /* phys for DMA */
 }
 
 /* add gpd link-list to active list */
@@ -518,7 +518,7 @@ void msdc_add_gpd(struct mmc_host *host, gpd_t *gpd, int num)
         if (!priv->active_head) {
             priv->active_head = gpd;
         } else {
-            priv->active_tail->next = (void*)(uintptr_t)virt_to_phys(gpd); /* ME173X kernel port: phys for DMA */
+            priv->active_tail->next = (void*)(uintptr_t)virt_to_phys(gpd); /* phys for DMA */
         }
         priv->active_tail = gpd + num - 1;
 
@@ -528,7 +528,7 @@ void msdc_add_gpd(struct mmc_host *host, gpd_t *gpd, int num)
         /* calculate and fill gpd checksum */
         while (gpd) {
             gpd->chksum = msdc_cal_checksum((u8 *)gpd, 16);
-            gpd = phys_to_virt((uintptr_t)gpd->next); /* ME173X kernel port: next holds phys */
+            gpd = phys_to_virt((uintptr_t)gpd->next); /* next holds phys */
         }
     }
 }
@@ -763,7 +763,7 @@ void msdc_abort(struct mmc_host *host)
 {
     u32 base = host->base;
 
-    /* ME173X kernel port: do not MSDC_RESET here - it wipes the
+    /* do not MSDC_RESET here - it wipes the
      * clock/bus/pad-tuning configuration restored nowhere else, and
      * every following transfer then fails.  Instead drain the RX
      * FIFO so the card can finish its burst and go idle (a plain
@@ -818,7 +818,7 @@ int msdc_abort_handler(struct mmc_host *host, int abort_card)
 	u32 status = 0;    
 	u32 state = 0; 
     
-	{ unsigned int dbg_iter = 0; /* ME173X kernel port: bound abort loop */
+	{ unsigned int dbg_iter = 0; /* bound abort loop */
 	while (state != 4) { // until status to "tran"
 			if (++dbg_iter > 20) {
 				printf("[ME173X-MSDC] abort_handler iteration cap state=%d\n", state);
@@ -850,7 +850,7 @@ int msdc_abort_handler(struct mmc_host *host, int abort_card)
 			}
 		}
 	}
-	} /* ME173X kernel port: end bounded abort loop */
+	} /* end bounded abort loop */
 	msdc_abort(host);
 	return 0;
 }
@@ -869,7 +869,7 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
     /* warning that interrupts are not enabled */
  //   WARN_ON((MSDC_READ32(MSDC_INTEN) & intrs) != intrs);
     while (((sts = MSDC_READ32(MSDC_INT)) & intrs) == 0) {
-        /* ME173X kernel port: the registered IRQ handler may have
+        /* the registered IRQ handler may have
          * consumed and cleared the INT bits already; check its
          * latched status too or completions get lost. */
         if (g_int_status[host->id] & intrs) {
@@ -891,20 +891,20 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
     return sts;
 }
 
-void lk_msdc_irq_handler(unsigned int irq)
+void me173x_msdc_irq_handler(unsigned int irq)
 {
 	u32 intrs,sts;
 	int hid = (me173x_msdc1_irq >= 0 && (int)irq == me173x_msdc1_irq) ? 1 : 0;
-	struct mmc_host *host = mmc_get_host(hid); /* ME173X kernel port: pick host by virq */
+	struct mmc_host *host = mmc_get_host(hid); /* pick host by virq */
 	u32 base = host->base;
 	
 	mt_irq_ack(irq);
 	intrs = MSDC_READ32(MSDC_INTEN);
 	msdc_intr_mask(host,intrs);
-	MSG(INT, "[lk_msdc_irq_handler]irq %x enable:%x %x\n",irq,intrs,MSDC_READ32(MSDC_INT));
+	MSG(INT, "[me173x_msdc_irq_handler]irq %x enable:%x %x\n",irq,intrs,MSDC_READ32(MSDC_INT));
 	if((sts = MSDC_READ32(MSDC_INT))& intrs){	
 		g_int_status[host->id] |= sts; /* accumulate: waiter may not have consumed previous bits yet */
-		MSG(INT, "[lk_msdc_irq_handler]send event,%x\n",g_int_status[host->id]);
+		MSG(INT, "[me173x_msdc_irq_handler]send event,%x\n",g_int_status[host->id]);
 		MSDC_WRITE32(MSDC_INT, sts);
 		event_signal(&msdc_int_event,0);
 	}
@@ -1179,7 +1179,7 @@ int msdc_wait_rsp(struct mmc_host *host, struct mmc_command *cmd)
 end:
 
     if (rsptyp == RESP_R1B) {
-        unsigned int dbg_poll = 0; /* ME173X kernel port: bound DAT0 wait */
+        unsigned int dbg_poll = 0; /* bound DAT0 wait */
         while ((MSDC_READ32(MSDC_PS) & 0x10000) != 0x10000) {
             if (++dbg_poll > 1000000U) {
                 printf("[ME173X-MSDC] R1B DAT0 wait timeout PS=0x%x\n",
@@ -1265,7 +1265,7 @@ static int msdc_app_cmd(struct mmc_host *host)
 	return err;
 }
 #if MSDC_USE_DMA_MODE
-int msdc_sg_init(struct lk_scatterlist *sg, void *buf, u32 buflen)
+int msdc_sg_init(struct me173x_scatterlist *sg, void *buf, u32 buflen)
 {
     int i = MAX_SG_POOL_SZ;
     char *ptr = (char *)buf;
@@ -1274,13 +1274,13 @@ int msdc_sg_init(struct lk_scatterlist *sg, void *buf, u32 buflen)
     msdc_flush_membuf(buf, buflen);
     while (i > 0) {
         if (buflen > MAX_SG_BUF_SZ) {
-            sg->addr = (u32)me173x_dma_phys(ptr); /* ME173X kernel port: DMA needs physical */
+            sg->addr = (u32)me173x_dma_phys(ptr); /* DMA needs physical */
             sg->len  = MAX_SG_BUF_SZ;
             buflen  -= MAX_SG_BUF_SZ;
             ptr     += MAX_SG_BUF_SZ;
             sg++; i--; 
         } else {
-            sg->addr = (u32)me173x_dma_phys(ptr); /* ME173X kernel port: DMA needs physical */
+            sg->addr = (u32)me173x_dma_phys(ptr); /* DMA needs physical */
             sg->len  = buflen;
             i--;
             break;
@@ -1300,7 +1300,7 @@ void msdc_dma_init(struct mmc_host *host, struct dma_config *cfg, void *buf, u32
     
     if (cfg->mode == MSDC_MODE_DMA_BASIC) {
         cfg->sglen = 1;
-        cfg->sg[0].addr = (u32)me173x_dma_phys(buf); /* ME173X kernel port: DMA needs physical */
+        cfg->sg[0].addr = (u32)me173x_dma_phys(buf); /* DMA needs physical */
         cfg->sg[0].len = buflen;
         msdc_flush_membuf(buf, buflen);
     } else {
@@ -1358,7 +1358,7 @@ int msdc_dma_config(struct mmc_host *host, struct dma_config *cfg)
     u32 sglen = cfg->sglen;
     u32 i, j, num, bdlen, arg, xfersz;
     u8  blkpad, dwpad, chksum;
-    struct lk_scatterlist *sg = cfg->sg;
+    struct me173x_scatterlist *sg = cfg->sg;
     gpd_t *gpd;
     bd_t *bd;
 
@@ -1403,7 +1403,7 @@ int msdc_dma_config(struct mmc_host *host, struct dma_config *cfg)
         msdc_dump_dma_desc(host);
         #endif
         msdc_flush_membuf(gpd, num * sizeof(gpd_t));
-        MSDC_WRITE32(MSDC_DMA_SA, (u32)virt_to_phys(&gpd[0])); /* ME173X kernel port: phys for DMA */
+        MSDC_WRITE32(MSDC_DMA_SA, (u32)virt_to_phys(&gpd[0])); /* phys for DMA */
         MSDC_SET_FIELD(MSDC_DMA_CFG, MSDC_DMA_CFG_DECSEN, chksum);
         MSDC_SET_FIELD(MSDC_DMA_CTRL, MSDC_DMA_CTRL_BRUSTSZ, cfg->burstsz);
         MSDC_SET_FIELD(MSDC_DMA_CTRL, MSDC_DMA_CTRL_MODE, 1);
@@ -1412,7 +1412,7 @@ int msdc_dma_config(struct mmc_host *host, struct dma_config *cfg)
         BUG_ON(sglen > MAX_BD_POOL_SZ);
         
         gpd = msdc_alloc_gpd(host, 1);
-        if (!gpd) /* ME173X kernel port: pool exhausted guard */
+        if (!gpd) /* pool exhausted guard */
             return MMC_ERR_FAILED;
         gpd->intr = 0;
         
@@ -1429,7 +1429,7 @@ int msdc_dma_config(struct mmc_host *host, struct dma_config *cfg)
         msdc_dump_dma_desc(host);
         #endif
         msdc_flush_membuf(gpd, (1 + 1) * sizeof(gpd_t));
-        MSDC_WRITE32(MSDC_DMA_SA, (u32)virt_to_phys(&gpd[0])); /* ME173X kernel port: phys for DMA */
+        MSDC_WRITE32(MSDC_DMA_SA, (u32)virt_to_phys(&gpd[0])); /* phys for DMA */
         MSDC_SET_FIELD(MSDC_DMA_CFG, MSDC_DMA_CFG_DECSEN, chksum);
         MSDC_SET_FIELD(MSDC_DMA_CTRL, MSDC_DMA_CTRL_BRUSTSZ, cfg->burstsz);
         MSDC_SET_FIELD(MSDC_DMA_CTRL, MSDC_DMA_CTRL_MODE, 1);
@@ -1483,7 +1483,7 @@ int msdc_dma_config(struct mmc_host *host, struct dma_config *cfg)
         msdc_dump_dma_desc(host);
         #endif
         msdc_flush_membuf(gpd, num * sizeof(gpd_t));
-        MSDC_WRITE32(MSDC_DMA_SA, (u32)virt_to_phys(&gpd[0])); /* ME173X kernel port: phys for DMA */
+        MSDC_WRITE32(MSDC_DMA_SA, (u32)virt_to_phys(&gpd[0])); /* phys for DMA */
         MSDC_SET_FIELD(MSDC_DMA_CFG, MSDC_DMA_CFG_DECSEN, chksum);
         MSDC_SET_FIELD(MSDC_DMA_CTRL, MSDC_DMA_CTRL_BRUSTSZ, cfg->burstsz);
         MSDC_SET_FIELD(MSDC_DMA_CTRL, MSDC_DMA_CTRL_MODE, 1);
@@ -1512,7 +1512,7 @@ void msdc_dma_start(struct mmc_host *host)
 {
     u32 base = host->base;
 
-    /* ME173X kernel port: descriptors were just written by the CPU
+    /* descriptors were just written by the CPU
      * into cacheable RAM; clean them (and the sg table) so the DMA
      * engine sees current contents. */
     arch_clean_invalidate_cache_range(msdc_gpd_pool[host->id],
@@ -1533,7 +1533,7 @@ void msdc_dma_stop(struct mmc_host *host)
 	u32 wints = MSDC_INT_XFER_COMPL | MSDC_INT_DATTMO | MSDC_INT_DATCRCERR;
 
     MSDC_SET_FIELD(MSDC_DMA_CTRL, MSDC_DMA_CTRL_STOP, 1);
-    { unsigned int dbg_poll = 0; /* ME173X kernel port: bound DMA wait */
+    { unsigned int dbg_poll = 0; /* bound DMA wait */
       while ((MSDC_READ32(MSDC_DMA_CFG) & MSDC_DMA_CFG_STS) != 0) {
           if (++dbg_poll > 1000000U) break;
       } }
@@ -1565,7 +1565,7 @@ int msdc_dma_wait_done(struct mmc_host *host, u32 timeout)
 
         if (status == 0 || status & MSDC_INT_DATTMO) {
             MSG(DMA, "[SD%d] DMA DAT timeout(%xh)\n", host->id, status);
-            /* ME173X kernel port: dump DMA state on timeout */
+            /* dump DMA state on timeout */
             {
                 gpd_t *gpd = priv->active_head;
                 printf("[ME173X-MSDC] DMA timeout: DMA_CA=0x%x DMA_CFG=0x%x DMA_CTRL=0x%x SDC_STS=0x%x INT=0x%x PS=0x%x CFG=0x%x gpd=%p SA=0x%x\n",
@@ -1772,7 +1772,7 @@ int msdc_dma_transfer(struct mmc_host *host, struct mmc_command *cmd, u8 *buf, u
         }
     }
 done:
-    /* ME173X kernel port: recycle descriptor pool per transfer;
+    /* recycle descriptor pool per transfer;
      * without this alloc_gpd() exhausts the pool after ~64
      * transfers and returns NULL. */
     msdc_reset_gpd(host);
@@ -1834,18 +1834,18 @@ int msdc_pio_read_word(struct mmc_host *host, u32 *ptr, u32 size)
     u32 base = host->base;
     u32 ints = MSDC_INT_DATCRCERR | MSDC_INT_DATTMO | MSDC_INT_XFER_COMPL;
 
-    /* ME173X kernel port: the MSDC RX FIFO drains at bus rate; a
+    /* the MSDC RX FIFO drains at bus rate; a
      * scheduler preemption here overruns it and loses the tail of
      * the block (CRC error / stall).  UEFI ran this loop with
      * interrupts threaded away; keep preemption off for the burst
      * (bounded by the iteration cap below). */
-    local_irq_disable(); /* ME173X kernel port: IRQs off too - timer IRQ mid-burst starves RX FIFO */
+    local_irq_disable(); /* IRQs off too - timer IRQ mid-burst starves RX FIFO */
     //u32 timeout = 100000;
     u32 status;
     u32 totalsz = size;
     u8  done = 0;
 	u8* u8ptr;
-    unsigned int dbg_iter = 0; /* ME173X kernel port: bound the spin below */
+    unsigned int dbg_iter = 0; /* bound the spin below */
     while (1) {
         if (++dbg_iter > 200000U) {
             printf("[ME173X-MSDC] pio_read_word stuck: status=0x%x size=%d fifocnt=%d iters=%u SDC_STS=0x%x FIFOCS=0x%x PS=0x%x CFG=0x%x RDDLY0=0x%x RDDLY1=0x%x PADTUNE=0x%x\n",
@@ -1909,7 +1909,7 @@ int msdc_pio_read_word(struct mmc_host *host, u32 *ptr, u32 size)
         }
     }
 
-    local_irq_enable(); /* ME173X kernel port: paired with entry above */
+    local_irq_enable(); /* paired with entry above */
     return err;
 }
 
@@ -1931,12 +1931,12 @@ int msdc_pio_write_word(struct mmc_host *host, u32 *ptr, u32 size)
     u32 base = host->base;
     u32 ints = MSDC_INT_DATCRCERR | MSDC_INT_DATTMO | MSDC_INT_XFER_COMPL;
 
-    local_irq_disable(); /* ME173X kernel port: IRQs off too - timer IRQ mid-burst starves RX FIFO */ /* ME173X kernel port: keep TX FIFO fed (see pio_read_word) */
+    local_irq_disable(); /* IRQs off too - timer IRQ mid-burst starves RX FIFO */ /* keep TX FIFO fed (see pio_read_word) */
     //u32 timeout = 250000;
     u32 status;
 	u8* u8ptr;
     msdc_priv_t *priv = (msdc_priv_t*)host->priv;
-    unsigned int dbg_iter = 0; /* ME173X kernel port: bound the spin below */
+    unsigned int dbg_iter = 0; /* bound the spin below */
 
     while (1) {
         if (++dbg_iter > 20000000U) {
@@ -1998,7 +1998,7 @@ int msdc_pio_write_word(struct mmc_host *host, u32 *ptr, u32 size)
         }
     }
 
-    local_irq_enable(); /* ME173X kernel port: paired with entry above */
+    local_irq_enable(); /* paired with entry above */
     return err;
 }
 
@@ -2065,14 +2065,14 @@ done:
         } else {
             printf("[SD%d] Read error (%d)\n", host->id, err);
         }
-        /* ME173X kernel port: a failed transfer can leave SDC busy
+        /* a failed transfer can leave SDC busy
          * forever (every following CMD then times out in send_cmd).
          * Abort the card, reset the controller and restore the
          * clock/bus configuration that MSDC_RESET wipes. */
         if (msdc_abort_handler(host, 1))
             printf("[SD%d] abort failed\n", host->id);
         msdc_abort(host);
-        msdc_config_clock(host, (host->card && mmc_card_ddr(host->card)) ? 1 : 0, host->sclk); /* ME173X kernel port: keep DDR mode */
+        msdc_config_clock(host, (host->card && mmc_card_ddr(host->card)) ? 1 : 0, host->sclk); /* keep DDR mode */
         msdc_config_bus(host, HOST_BUS_WIDTH_8);
         msdc_set_timeout(host, 100000000, 0);
     }
@@ -2130,11 +2130,11 @@ done:
         } else {
             printf("[SD%d] Write error (%d)\n", host->id, err);
         }
-        /* ME173X kernel port: see pio_bread recovery above. */
+        /* see pio_bread recovery above. */
         if (msdc_abort_handler(host, 1))
             printf("[SD%d] abort failed\n", host->id);
         msdc_abort(host);
-        msdc_config_clock(host, (host->card && mmc_card_ddr(host->card)) ? 1 : 0, host->sclk); /* ME173X kernel port: keep DDR mode */
+        msdc_config_clock(host, (host->card && mmc_card_ddr(host->card)) ? 1 : 0, host->sclk); /* keep DDR mode */
         msdc_config_bus(host, HOST_BUS_WIDTH_8);
         msdc_set_timeout(host, 100000000, 0);
     }
@@ -3278,8 +3278,8 @@ int msdc_init(struct mmc_host *host, int id)
     memset(priv, 0, sizeof(msdc_priv_t));
 
     host->id     = id;
-    host->base   = (u32)me173x_msdc_ioremap(base); /* ME173X kernel port: ioremap physical MSDC base */
-    base         = host->base; /* ME173X kernel port: local base must also be VA (macros below use it) */
+    host->base   = (u32)me173x_msdc_ioremap(base); /* ioremap physical MSDC base */
+    base         = host->base; /* local base must also be VA (macros below use it) */
     host->f_max  = MSDC_MAX_SCLK;
     host->f_min  = MSDC_MIN_SCLK;
     host->blkbits= MMC_BLOCK_BITS;

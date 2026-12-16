@@ -1,5 +1,5 @@
 /** @file
-  LK debug compatibility.
+  Debug compatibility shims.
 **/
 
 #ifndef _LK_COMPAT_DEBUG_H_

@@ -1,5 +1,5 @@
-#ifndef ME173X_LK_TYPEDEFS_H
-#define ME173X_LK_TYPEDEFS_H
+#ifndef ME173X_TYPEDEFS_H
+#define ME173X_TYPEDEFS_H
 
 #include <linux/types.h>
 
@@ -11,4 +11,4 @@
 #define FALSE 0
 #endif
 
-#endif /* ME173X_LK_TYPEDEFS_H */
+#endif /* ME173X_TYPEDEFS_H */

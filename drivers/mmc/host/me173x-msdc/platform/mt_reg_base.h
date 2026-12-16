@@ -2,7 +2,7 @@
 #define __MT6589_H__
 
 /* I/O mapping */
-#define IO_PHYS            	((unsigned long)me173x_io_base_va) /* ME173X kernel port: ioremap()ed VA of 0x10000000 */
+#define IO_PHYS            	((unsigned long)me173x_io_base_va) /* ioremap()ed VA of 0x10000000 */
 #define IO_SIZE            	0x00100000
 
 
@@ -52,7 +52,7 @@
 #define RTC_BASE 			(0xE000)
 #define SEJ_BASE         	(IO_PHYS + 0x0002D000)
 #define IRDA_BASE       	(IO_PHYS + 0x0002F000) //(IO_PHYS + 0x00037000)
-#define MSDC0_BASE          (0x11230000U) /* ME173X kernel port: physical; ioremap()ed in msdc_init */
+#define MSDC0_BASE          (0x11230000U) /* physical; ioremap()ed in msdc_init */
 #define MSDC1_BASE          (0x11240000U)
 #define MSDC2_BASE          (0x11250000U)
 #define MSDC3_BASE          (0x11260000U)

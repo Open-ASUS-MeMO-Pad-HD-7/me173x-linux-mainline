@@ -15,7 +15,7 @@ extern "C" {
 
 /* SDIO register/response constants (values per SDIO specification, as
  * in mainline <linux/mmc/sdio.h>) needed by the FEATURE_MMC_SDIO
- * sections of mmc_core.c; this LK port shipped without them.
+ * sections of mmc_core.c; the stack headers did not ship them.
  */
 #define SDIO_CCCR_CCCR		0x00
 #define SDIO_CCCR_REV_1_00	0
@@ -865,7 +865,7 @@ struct mmc_erase_part{
 extern int mmc_init(int id);
 extern void mmc_hard_reset(void);
 extern struct mmc_host *mmc_get_host(int id);
-extern struct mmc_card *lk_mmc_get_card(int id);
+extern struct mmc_card *me173x_mmc_get_card(int id);
 extern int mmc_init_host(struct mmc_host *host, int id);
 extern int msdc_iorw(struct mmc_card *card, int write, unsigned fn,
 		     unsigned addr, int incr_addr, u8 *buf, unsigned blocks,
@@ -874,30 +874,30 @@ extern void msdc_register_hwirq(struct mmc_host *host,
 				hw_irq_handler_t handler);
 extern int mmc_init_card(struct mmc_host *host, struct mmc_card *card);
 extern int mmc_set_blk_length(struct mmc_host *host, u32 blklen);
-extern int lk_mmc_set_bus_width(struct mmc_host *host, struct mmc_card *card, int width);
+extern int me173x_mmc_set_bus_width(struct mmc_host *host, struct mmc_card *card, int width);
 extern int mmc_card_avail(struct mmc_host *host);
 extern int mmc_card_protected(struct mmc_host *host);
-extern void lk_mmc_set_clock(struct mmc_host *host, int ddr, u32 hz);
+extern void me173x_mmc_set_clock(struct mmc_host *host, int ddr, u32 hz);
 extern int mmc_block_read(int dev_num, unsigned long blknr, u32 blkcnt, unsigned long *dst);
 extern int mmc_block_write(int dev_num, unsigned long blknr, u32 blkcnt, unsigned long *src);
 extern int mmc_deselect_all_card(struct mmc_host *host);
-extern int lk_mmc_select_card(struct mmc_host *host, struct mmc_card *card);
+extern int me173x_mmc_select_card(struct mmc_host *host, struct mmc_card *card);
 
 extern int mmc_read_ext_csd(struct mmc_host *host, struct mmc_card *card);
-extern int lk_mmc_switch(struct mmc_host *host, struct mmc_card *card, u8 set, u8 index, u8 value);
+extern int me173x_mmc_switch(struct mmc_host *host, struct mmc_card *card, u8 set, u8 index, u8 value);
 extern int mmc_read(u32 src, u8 *dst, int size);
 extern int mmc_write(u8 *src, u32 dst, int size);
 
 extern int mmc_erase_start(struct mmc_card *card, u64 addr);
 extern int mmc_erase_end(struct mmc_card *card, u64 addr);
-extern int lk_mmc_erase(struct mmc_card *card, u32 arg);
+extern int me173x_mmc_erase(struct mmc_card *card, u32 arg);
 extern int mmc_do_erase(int dev_num,u64 start_addr,u64 len);
-extern int lk_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,	
+extern int me173x_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,	
     unsigned addr, u8 in, u8* out);
-extern int lk_mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
+extern int me173x_mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
 	unsigned addr, int incr_addr, u8 *buf, unsigned blocks, unsigned blksz);
-extern int lk_mmc_sdio_proc_pending_irqs(struct mmc_card *card);
-extern int lk_mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable);
+extern int me173x_mmc_sdio_proc_pending_irqs(struct mmc_card *card);
+extern int me173x_mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable);
 extern int mmc_legacy_init(int verbose);
 #ifdef __cplusplus
 }

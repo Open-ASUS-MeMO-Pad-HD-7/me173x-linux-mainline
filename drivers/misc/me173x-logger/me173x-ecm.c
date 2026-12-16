@@ -3,7 +3,7 @@
  * me173x-ecm - CDC ECM ethernet function for the ME173X composite
  * USB gadget (second function next to the ACM printk logger).
  *
- * The LK MUSB stack in mt_usbd.c/mt_usbtty.c is polled by the logger
+ * The USB stack in mt_usbd.c/mt_usbtty.c is polled by the logger
  * thread; this file registers a plain ethernet netdev whose TX queue
  * and RX completion are serviced from me173x_ecm_poll(), called from
  * the same thread right after usbdl_poll().  Frames move through the

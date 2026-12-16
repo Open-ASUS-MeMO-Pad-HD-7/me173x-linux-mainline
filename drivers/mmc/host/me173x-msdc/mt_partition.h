@@ -1,5 +1,5 @@
 /** @file
-  Minimal MTK partition/block-device definitions used by the ported MSDC stack.
+  Minimal MTK partition/block-device definitions used by the MSDC stack.
 **/
 
 #ifndef _MT_PARTITION_H_

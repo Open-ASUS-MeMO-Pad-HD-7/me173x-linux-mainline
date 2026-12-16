@@ -146,6 +146,8 @@ static void me173x_logger_dump_dev(void)
 	filp_close(f, NULL);
 }
 
+static int me173x_logger_hw_init(void);
+
 static int me173x_logger_thread_fn(void *data)
 {
 	struct me173x_printk_message pmsg = { .pbufs = &me173x_pbufs };
@@ -153,6 +155,12 @@ static int me173x_logger_thread_fn(void *data)
 	bool configured_reported = false;
 	u64 seq = 0;
 	unsigned int i;
+
+	/* All hardware init happens here, in thread context: a wedge
+	 * in PHY/USB bring-up can never block boot initcalls.
+	 */
+	if (me173x_logger_hw_init())
+		return 0;
 
 	while (!kthread_should_stop()) {
 		usbdl_poll();
@@ -199,10 +207,11 @@ static int me173x_logger_thread_fn(void *data)
 	return 0;
 }
 
-static int __init me173x_logger_init(void)
+static int me173x_logger_hw_init(void)
 {
 	int ret;
 
+	pr_err("me173x-logger: hw init start\n");
 	me173x_musb_io = ioremap(ME173X_MUSB_PHYS_BASE, ME173X_MUSB_PHYS_SIZE);
 	if (!me173x_musb_io) {
 		pr_err("me173x-logger: ioremap failed\n");
@@ -218,6 +227,7 @@ static int __init me173x_logger_init(void)
 	ret = usbdl_init();
 	if (ret)
 		pr_warn("me173x-logger: usbdl_init returned %d\n", ret);
+	pr_err("me173x-logger: hw init usbdl done\n");
 
 	/*
 	 * The controller was already enumerated by UEFI and the firmware reset
@@ -232,13 +242,6 @@ static int __init me173x_logger_init(void)
 	me173x_flag_hw_ready = 1;
 	pr_info("me173x-logger: connected, waiting for host enumeration\n");
 
-	me173x_logger_thread = kthread_run(me173x_logger_thread_fn, NULL,
-					   "me173x-logger");
-	if (IS_ERR(me173x_logger_thread)) {
-		pr_err("me173x-logger: kthread failed\n");
-		return PTR_ERR(me173x_logger_thread);
-	}
-
 	ret = me173x_ecm_init();
 	if (ret)
 		pr_warn("me173x-logger: ecm init failed %d (log only)\n", ret);
@@ -246,11 +249,25 @@ static int __init me173x_logger_init(void)
 	pr_info("me173x-logger: USB log gadget up (1d6b:0104)\n");
 	return 0;
 }
+
+static int __init me173x_logger_init(void)
+{
+	me173x_logger_thread = kthread_run(me173x_logger_thread_fn, NULL,
+					   "me173x-logger");
+	if (IS_ERR(me173x_logger_thread)) {
+		pr_err("me173x-logger: kthread failed\n");
+		return PTR_ERR(me173x_logger_thread);
+	}
+	return 0;
+}
+
 /*
- * subsys_initcall on purpose: the logger needs nothing but the
- * printk ring, so it comes up before clk/regulator/cpufreq/SDIO
- * probing.  If any of that hangs, the USB log tail up to the hang
- * point is already being streamed and captured on the host.
+ * subsys_initcall on purpose, spawn-only: the initcall merely starts
+ * the logger thread (which does all hardware init itself, see
+ * me173x_logger_hw_init), so it comes up before clk/regulator/
+ * cpufreq/SDIO probing and can never block boot initcalls.  If any
+ * of that probing hangs, the USB log tail up to the hang point is
+ * already being streamed and captured on the host.
  */
 subsys_initcall(me173x_logger_init);
 

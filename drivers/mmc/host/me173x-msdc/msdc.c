@@ -100,7 +100,7 @@ static msdc_priv_t msdc_priv[MSDC_MAX_NUM];
 static gpd_t msdc_gpd_pool[MSDC_MAX_NUM][MAX_GPD_POOL_SZ] __attribute__ ((aligned(32)));
 static bd_t  msdc_bd_pool[MSDC_MAX_NUM][MAX_BD_POOL_SZ] __attribute__ ((aligned(32)));
 static event_t msdc_int_event;
-static u32 g_int_status = 0;
+static volatile u32 g_int_status = 0; /* ME173X kernel port: set by IRQ handler, read by waiter */
 void msdc_dump_card_status(u32 card_status)
 {
 #if MSDC_DEBUG
@@ -901,7 +901,7 @@ void lk_msdc_irq_handler(unsigned int irq)
 	msdc_intr_mask(host,intrs);
 	MSG(INT, "[lk_msdc_irq_handler]irq %x enable:%x %x\n",irq,intrs,MSDC_READ32(MSDC_INT));
 	if((sts = MSDC_READ32(MSDC_INT))& intrs){	
-		g_int_status = sts;
+		g_int_status |= sts; /* accumulate: waiter may not have consumed previous bits yet */
 		MSG(INT, "[lk_msdc_irq_handler]send event,%x\n",g_int_status);
 		MSDC_WRITE32(MSDC_INT, sts);
 		event_signal(&msdc_int_event,0);

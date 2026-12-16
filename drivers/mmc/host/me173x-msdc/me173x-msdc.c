@@ -23,6 +23,7 @@
 #include <linux/kthread.h>
 #include <linux/interrupt.h>
 #include <linux/dma-mapping.h>
+#include <linux/mutex.h>
 #include <asm/cacheflush.h>
 #include <linux/sched.h>
 #include <linux/string.h>
@@ -313,6 +314,7 @@ struct me173x_msdc_dev {
 	u32 data_start;		/* first sector of PMT USRDATA on the card */
 	u8 *bounce;
 	dma_addr_t bounce_phys;
+	struct mutex lock;	/* serialises host + bounce buffer access */
 };
 
 static blk_status_t me173x_msdc_queue_rq(struct blk_mq_hw_ctx *hctx,
@@ -325,6 +327,7 @@ static blk_status_t me173x_msdc_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	blk_mq_start_request(rq);
 
+	mutex_lock(&dev->lock);
 	for (bio = rq->bio; bio; bio = bio->bi_next) {
 		struct bio_vec bv;
 		struct bvec_iter iter;
@@ -378,6 +381,7 @@ static blk_status_t me173x_msdc_queue_rq(struct blk_mq_hw_ctx *hctx,
 			break;
 	}
 
+	mutex_unlock(&dev->lock);
 	blk_mq_end_request(rq, status);
 	return status;
 }
@@ -592,6 +596,7 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	dev->pdev = pdev;
 	me173x_dev_single = dev;
+	mutex_init(&dev->lock);
 
 	/* MSDC0 clock gate lives in PERI_PDN0 (clear bit 13 to ungate). */
 	peri = ioremap(0x10003000, 0x1000);

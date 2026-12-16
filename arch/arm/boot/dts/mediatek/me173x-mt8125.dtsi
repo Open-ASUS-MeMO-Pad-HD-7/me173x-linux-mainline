@@ -65,6 +65,11 @@
 		#clock-cells = <0>;
 	};
 
+	pwrap: pwrap@1000f000 {
+		compatible = "mediatek,mt8125-pwrap";
+		reg = <0x1000f000 0x1000>;
+	};
+
 	vcore_reg: regulator-vcore {
 		compatible = "me173x,spm-regulator";
 		reg = <0x10006000 0x1000>;

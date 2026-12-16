@@ -28,6 +28,7 @@
 #include <linux/sched.h>
 #include <linux/string.h>
 #include <linux/stdarg.h>
+#include <linux/soc/mediatek/me173x-pwrap.h>
 
 #include "kernel/event.h"
 #include "mt_partition.h"
@@ -565,12 +566,26 @@ static void me173x_combo_power_on(void)
 	 * high, RST high, with the DFT stable times.
 	 */
 	msleep(100); /* DFT_LDO_STABLE_TIME */
+	/* Export PMIC RTC 32K to the combo chip (vendor pwr_on step 2);
+	 * without it the MT6628 ROM never boots and SDIO stays silent.
+	 * The wrap FSM was left running by the bootloader.
+	 */
+	{
+		int tries, ret = -ENODEV;
+
+		for (tries = 0; tries < 40 && !me173x_pwrap_ready(); tries++)
+			msleep(50);
+		if (me173x_pwrap_ready())
+			ret = me173x_pwrap_rtc_export_32k_gps();
+		pr_err("me173x-msdc-sdio: RTC 32K export ret=%d\n", ret);
+	}
+	msleep(100); /* DFT_RTC_STABLE_TIME */
 	msleep(10); /* DFT_OFF_STABLE_TIME */
 	me173x_gpio_set_out(176, 1); /* PMU high */
 	msleep(30); /* DFT_RST_STABLE_TIME */
 	me173x_gpio_set_out(225, 1); /* RST high */
 	msleep(30); /* DFT_ON_STABLE_TIME */
-	msleep(100); /* ROM settle before SDIO enumeration */
+	msleep(300); /* ROM settle before SDIO enumeration */
 	pr_err("me173x-msdc-sdio: PMU176 dout=%u RST225 dout=%u (after power on)\n",
 	       (readl(me173x_gpio0_base + 0x800 +
 		      (176 / 16) * 16) >> (176 % 16)) & 1,

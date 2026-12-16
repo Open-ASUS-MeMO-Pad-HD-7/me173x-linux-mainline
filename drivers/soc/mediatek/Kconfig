@@ -89,4 +89,13 @@ config MTK_SOCINFO
 	  information about the SoC to the userspace including the
 	  manufacturer name, marketing name and soc name.
 
+config ME173X_PWRAP
+	tristate "ME173X PMIC wrap (MT6320 PWRAP WACS2)"
+	depends on ARCH_MEDIATEK && HAS_IOMEM
+	help
+	  Minimal PMIC wrap access for the MT6320 PMIC used with
+	  MT6589-family SoCs (mainline mtk-pmic-wrap has no support
+	  for it).  Provides single-register read/write over WACS2
+	  and exports the RTC 32K clock for the combo chip.
+
 endmenu

@@ -21,6 +21,9 @@
 
 struct me173x_spm_reg {
 	void __iomem *regs;
+	unsigned int cached_sel; /* AP_DVFS_CON_SET level bits are write-only;
+				  * reads return ACK+garbage (raw boot value
+				  * 0x80000007), so cache the last selector. */
 };
 
 static const unsigned int me173x_vcore_voltages[] = {
@@ -52,25 +55,18 @@ static int me173x_spm_set_voltage_sel(struct regulator_dev *rdev,
 				      unsigned int selector)
 {
 	struct me173x_spm_reg *reg = rdev_get_drvdata(rdev);
+	int ret = me173x_spm_dvfs_set(reg, 3 - selector);
 
-	return me173x_spm_dvfs_set(reg, 3 - selector);
+	if (!ret)
+		reg->cached_sel = selector;
+	return ret;
 }
 
 static int me173x_spm_get_voltage_sel(struct regulator_dev *rdev)
 {
 	struct me173x_spm_reg *reg = rdev_get_drvdata(rdev);
-	u32 level = readl(reg->regs + ME173X_SPM_AP_DVFS_CON_SET) & 0x7;
-	static const int level_to_sel[] = { 3, 2, 1, 0, 0 };
 
-	/*
-	 * Boot level can be 4 (5-level PTP mapping, 950 mV) or the
-	 * register can read back all-ones before the PMIC wrapper is
-	 * touched.  Never fail registration for that: clamp to the
-	 * nearest sane selector instead.
-	 */
-	if (level > 4)
-		return 2; /* assume 1150 mV boot OPP */
-	return level_to_sel[level];
+	return reg->cached_sel;
 }
 
 static int me173x_spm_list_voltage(struct regulator_dev *rdev,
@@ -136,6 +132,15 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 
 	pr_err("me173x-spm: dvfs_con raw=0x%x\n",
 	       readl(reg->regs + ME173X_SPM_AP_DVFS_CON_SET));
+	/* Seed the selector cache from the boot level (clamped): the
+	 * level bits are write-only, reads return ACK + garbage.
+	 */
+	{
+		u32 level = readl(reg->regs + ME173X_SPM_AP_DVFS_CON_SET) & 0x7;
+		static const int level_to_sel[] = { 3, 2, 1, 0, 0 };
+
+		reg->cached_sel = level <= 4 ? level_to_sel[level] : 2;
+	}
 
 	config.dev = dev;
 	config.of_node = dev->of_node;

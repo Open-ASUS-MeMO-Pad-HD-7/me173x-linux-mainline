@@ -473,11 +473,19 @@ static void me173x_gpio_set_mode(int pin, int mode)
 
 	if (pin >= 114) {
 		void __iomem *reg1 = me173x_gpio1_base + 0xC00 + (pin / 16) * 16;
+		void __iomem *reg1r = me173x_gpio1_base + 0xC00 +
+			((pin - 114) / 16) * 16;
+		int bit1r = ((pin - 114) % 16) * 2;
 
 		v = readl(reg1);
 		v &= ~(3u << bit);
 		v |= (u32)mode << bit;
 		writel(v, reg1);
+
+		v = readl(reg1r);
+		v &= ~(3u << bit1r);
+		v |= (u32)mode << bit1r;
+		writel(v, reg1r);
 	}
 }
 
@@ -535,7 +543,7 @@ static int me173x_combo_pins_setup(struct device *dev)
 
 	/* Readback diagnostics: mode of MSDC1-block pins + PMU/RST state. */
 	{
-		unsigned int modes = 0, modes1 = 0;
+		unsigned int modes = 0, modes1 = 0, modes1r = 0;
 		unsigned int dout176, dout225;
 
 		for (pin = 160; pin <= 171; pin++) {
@@ -543,20 +551,26 @@ static int me173x_combo_pins_setup(struct device *dev)
 				0xC00 + (pin / 16) * 16;
 			void __iomem *reg1 = me173x_gpio1_base +
 				0xC00 + (pin / 16) * 16;
+			void __iomem *reg1r = me173x_gpio1_base + 0xC00 +
+				((pin - 114) / 16) * 16;
 			unsigned int m = (readl(reg) >> ((pin % 16) * 2)) & 3;
 			unsigned int m1 = (readl(reg1) >> ((pin % 16) * 2)) & 3;
+			unsigned int m1r = (readl(reg1r) >>
+				(((pin - 114) % 16) * 2)) & 3;
 
 			if (m == 1)
 				modes |= 1u << (pin - 160);
 			if (m1 == 1)
 				modes1 |= 1u << (pin - 160);
+			if (m1r == 1)
+				modes1r |= 1u << (pin - 160);
 		}
 		dout176 = (readl(me173x_gpio_base_for_pin(176) + 0x800 +
 				 (176 / 32) * 16) >> (176 % 32)) & 1;
 		dout225 = (readl(me173x_gpio_base_for_pin(225) + 0x800 +
 				 (225 / 32) * 16) >> (225 % 32)) & 1;
-		pr_err("me173x-msdc-sdio: pin modes 160-171 mask0=0x%x mask1=0x%x PMU176 dout=%u RST225 dout=%u\n",
-		       modes, modes1, dout176, dout225);
+		pr_err("me173x-msdc-sdio: pin modes 160-171 mask0=0x%x mask1=0x%x mask1r=0x%x PMU176 dout=%u RST225 dout=%u\n",
+		       modes, modes1, modes1r, dout176, dout225);
 	}
 	return 0;
 }
@@ -576,6 +590,11 @@ static void me173x_combo_power_on(void)
 	me173x_gpio_set_out(225, 1); /* RST high */
 	msleep(30); /* DFT_ON_STABLE_TIME */
 	msleep(100); /* ROM settle before SDIO enumeration */
+	pr_err("me173x-msdc-sdio: PMU176 dout=%u RST225 dout=%u (after power on)\n",
+	       (readl(me173x_gpio_base_for_pin(176) + 0x800 +
+		      (176 / 32) * 16) >> (176 % 32)) & 1,
+	       (readl(me173x_gpio_base_for_pin(225) + 0x800 +
+		      (225 / 32) * 16) >> (225 % 32)) & 1);
 }
 
 static int me173x_msdc_init_work_sdio(void *data)

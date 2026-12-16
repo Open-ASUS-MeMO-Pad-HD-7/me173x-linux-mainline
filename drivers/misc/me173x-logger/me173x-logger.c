@@ -102,6 +102,11 @@ struct lk_printk_buffers {
 	char scratchbuf[1024];
 };
 
+/*
+ * Layout mirrors kernel/printk/internal.h struct printk_record at
+ * kernel 7.3.8.  Re-verify on every version bump: a mismatch here
+ * corrupts the log replay silently.
+ */
 struct lk_printk_message {
 	struct lk_printk_buffers *pbufs;
 	unsigned int outbuf_len;

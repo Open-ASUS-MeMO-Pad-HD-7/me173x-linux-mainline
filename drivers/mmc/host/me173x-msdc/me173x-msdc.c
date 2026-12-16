@@ -162,26 +162,29 @@ void dprintf(int Level, const char *Fmt, ...)
 
 void event_init(event_t *Event, INT32 Signaled, UINT32 Flags)
 {
-	(void)Flags;
+	Event->Flags = Flags;
 	Event->Signaled = Signaled;
+	init_waitqueue_head(&Event->wq);
 }
 
 void event_wait(event_t *Event)
 {
-	unsigned int spins = 0;
-
-	while (Event->Signaled == 0) {
-		cpu_relax();
-		if ((++spins & 0x3ff) == 0)
-			cond_resched();
-	}
-	Event->Signaled = 0;
+	/*
+	 * Sleep instead of the old cpu_relax spin: on a weak ARMv7 a
+	 * long spin here starves everything else.  The timeout keeps
+	 * the call bounded even if a signal gets lost.
+	 */
+	wait_event_interruptible_timeout(Event->wq, Event->Signaled != 0,
+					 msecs_to_jiffies(10));
+	if (Event->Signaled && (Event->Flags & EVENT_FLAG_AUTOUNSIGNAL))
+		Event->Signaled = 0;
 }
 
 void event_signal(event_t *Event, INT32 Reschedule)
 {
 	(void)Reschedule;
 	Event->Signaled = 1;
+	wake_up_interruptible(&Event->wq);
 }
 
 void mt_irq_set_sens(UINT32 Irq, UINT32 Sens)
@@ -259,7 +262,12 @@ static int me173x_msdc_read_pmt(struct mmc_host *host, u32 *data_start,
 
 	user_base = 0;
 	for (i = 0; i < (0x10000 - 4) / (int)PMT_ENTRY_SIZE; i++) {
-		struct pmt_entry *e = (struct pmt_entry *)(buf + 4 + i * PMT_ENTRY_SIZE);
+		struct pmt_entry *e;
+
+		/* Belt-and-braces bounds check on top of the loop bound. */
+		if (4 + (i + 1) * (int)PMT_ENTRY_SIZE > 0x10000)
+			break;
+		e = (struct pmt_entry *)(buf + 4 + i * PMT_ENTRY_SIZE);
 
 		if (e->name[0] == '\0')
 			break;
@@ -270,7 +278,11 @@ static int me173x_msdc_read_pmt(struct mmc_host *host, u32 *data_start,
 	}
 
 	for (i = 0; i < (0x10000 - 4) / (int)PMT_ENTRY_SIZE; i++) {
-		struct pmt_entry *e = (struct pmt_entry *)(buf + 4 + i * PMT_ENTRY_SIZE);
+		struct pmt_entry *e;
+
+		if (4 + (i + 1) * (int)PMT_ENTRY_SIZE > 0x10000)
+			break;
+		e = (struct pmt_entry *)(buf + 4 + i * PMT_ENTRY_SIZE);
 
 		if (e->name[0] == '\0')
 			break;
@@ -348,6 +360,13 @@ static blk_status_t me173x_msdc_queue_rq(struct blk_mq_hw_ctx *hctx,
 				u32 nblks = chunk / 512;
 				int err;
 
+				/* LK blk_read/write take u32 sectors: never
+				 * let data_start + sector wrap on huge cards.
+				 */
+				if ((u64)dev->data_start + sector > U32_MAX) {
+					status = BLK_STS_IOERR;
+					break;
+				}
 				if (!nblks)
 					break;
 				if (rq_data_dir(rq) == WRITE) {
@@ -478,8 +497,8 @@ static int me173x_combo_pins_setup(struct device *dev)
 {
 	int pin;
 
-	me173x_gpio0_base = ioremap(0x10005000, 0x1000);
-	me173x_gpio1_base = ioremap(0x1020c000, 0x1000);
+	me173x_gpio0_base = devm_ioremap(dev, 0x10005000, 0x1000);
+	me173x_gpio1_base = devm_ioremap(dev, 0x1020c000, 0x1000);
 	if (!me173x_gpio0_base || !me173x_gpio1_base) {
 		dev_err(dev, "combo gpio ioremap failed\n");
 		return -ENOMEM;
@@ -557,7 +576,9 @@ static int me173x_msdc_init_work_sdio(void *data)
 			pr_info("me173x-msdc-sdio: func %u vendor=0x%04x device=0x%04x class=0x%x\n",
 				f->num, f->vendor, f->device, f->class);
 	}
-	dev->disk_registered = true;
+	/* SDIO combo is not a block disk; the modem core syncs with
+	 * it over the SDIO bus in later phases.  Nothing to register.
+	 */
 	return 0;
 }
 
@@ -745,11 +766,9 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 	/* MSDC clock gate lives in PERI_PDN0_CLR (write bit to ungate):
 	 * MSDC0 bit 13, MSDC1 bit 14.
 	 */
-	peri = ioremap(0x10003000, 0x1000);
-	if (peri) {
+	peri = devm_ioremap(&pdev->dev, 0x10003000, 0x1000);
+	if (peri)
 		writel(BIT(dev->is_sdio ? 14 : 13), peri + 0x10);
-		iounmap(peri);
-	}
 
 	if (dev->is_sdio) {
 		err = me173x_combo_pins_setup(&pdev->dev);
@@ -759,6 +778,10 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 
 	/* LK code accesses the 0x10000000 I/O window by absolute address;
 	 * map it once and point IO_PHYS-based macros at the VA.
+	 */
+	/* Shared LK I/O window for both MSDC instances: mapped once for
+	 * the driver lifetime on purpose (never unmapped; built-in
+	 * driver, devices are never removed).
 	 */
 	if (!me173x_io_base_va) {
 		me173x_io_base_va = (unsigned long)ioremap(0x10000000, 0x100000);

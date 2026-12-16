@@ -53,7 +53,7 @@
 /*--------------------------------------------------------------------------*/
 #define MSDC_FIFO_SZ            (128)
 #define MSDC_FIFO_THD           (128)
-#define MSDC_MAX_NUM            (2)
+#define MSDC_MAX_NUM            (4) /* hosts 0..3; combo SDIO is MSDC3 (stock CONFIG_MTK_WCN_CMB_SDIO_SLOT=3) */
 
 #define MSDC_MS                 (0)
 #define MSDC_SDMMC              (1)

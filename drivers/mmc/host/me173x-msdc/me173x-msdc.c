@@ -543,6 +543,11 @@ static int me173x_combo_pins_setup(struct device *dev)
 	 * toggling during SDIO init in the wide DIN sampling was
 	 * the backlight PWM, not an MSDC clock.
 	 */
+	/* MSDC3 pad candidates (DCT mode01 blocks); wide DIN sampling
+	 * on host 3 will show which of these actually carry CLK/CMD.
+	 */
+	for (pin = 160; pin <= 171; pin++)
+		me173x_gpio_set_mode(pin, 1);
 	me173x_gpio_set_mode(180, 1);
 	me173x_gpio_pull_enable(180, 1); /* pull-up */
 	me173x_gpio_set_mode(181, 1);
@@ -650,32 +655,33 @@ static void me173x_combo_power_on(void)
 			      (225 / 16) * 16) >> (225 % 16)) & 1,
 		       readl(me173x_peri_base + 0xC),
 		       readl(me173x_peri_base + 0x3018),
-		       (readl(me173x_peri_base + 0x3018) >> 14) & 1);
+		       (readl(me173x_peri_base + 0x3018) >> 16) & 1);
 		/* MSDC clock muxes live in TOPCK CLK_CFG registers:
-		 * MSDC1 = CLK_CFG_2 bits[2:0] (+pdn bit7), MSDC0 (known
-		 * good, eMMC works) = CLK_CFG_8 bits[10:8] (+pdn bit15).
-		 * The bootloader only sets up the mux it boots from;
-		 * copy the working MSDC0 selection to MSDC1 if needed.
+		 * MSDC3 (combo) = CLK_CFG_2 bits[18:16] (+pdn bit23),
+		 * MSDC0 (known good, eMMC works) = CLK_CFG_8 bits[10:8]
+		 * (+pdn bit15).  Copy the working MSDC0 selection to
+		 * MSDC3 if needed.
 		 */
 		{
 			u32 cfg2 = readl(me173x_peri_base + 0x148);
 			u32 cfg8 = readl(me173x_peri_base + 0x164);
-			u32 sel1 = cfg2 & 0x7;
+			u32 sel3 = (cfg2 >> 16) & 0x7;
 			u32 sel0 = (cfg8 >> 8) & 0x7;
-			u32 pdn1 = (cfg2 >> 7) & 1;
+			u32 pdn3 = (cfg2 >> 23) & 1;
 			void __iomem *apmixed = ioremap(0x10209000, 0x1000);
 
-			pr_err("me173x-msdc-sdio: CLK_CFG_2=0x%x MSDC1 sel=%u pdn=%u | CLK_CFG_8=0x%x MSDC0 sel=%u pdn=%u | MSDCPLL_CON0=0x%x PWR=0x%x\n",
-			       cfg2, sel1, pdn1, cfg8, sel0,
+			pr_err("me173x-msdc-sdio: CLK_CFG_2=0x%x MSDC3 sel=%u pdn=%u | CLK_CFG_8=0x%x MSDC0 sel=%u pdn=%u | MSDCPLL_CON0=0x%x PWR=0x%x\n",
+			       cfg2, sel3, pdn3, cfg8, sel0,
 			       (cfg8 >> 15) & 1,
 			       apmixed ? readl(apmixed + 0x250) : 0,
 			       apmixed ? readl(apmixed + 0x268) : 0);
 			if (apmixed)
 				iounmap(apmixed);
-			if (sel1 != sel0 || pdn1) {
-				cfg2 = (cfg2 & ~0x7u & ~(1u << 7)) | sel0;
+			if (sel3 != sel0 || pdn3) {
+				cfg2 = (cfg2 & ~(0x7u << 16) & ~(1u << 23)) |
+					(sel0 << 16);
 				writel(cfg2, me173x_peri_base + 0x148);
-				pr_err("me173x-msdc-sdio: MSDC1 mux fixed -> CLK_CFG_2=0x%x (sel=%u pdn=0)\n",
+				pr_err("me173x-msdc-sdio: MSDC3 mux fixed -> CLK_CFG_2=0x%x (sel=%u pdn=0)\n",
 				       readl(me173x_peri_base + 0x148), sel0);
 			}
 		}
@@ -695,8 +701,8 @@ static int me173x_msdc_init_work_sdio(void *data)
 	struct mmc_card *card;
 	int err, i;
 
-	host = mmc_get_host(1);
-	card = me173x_mmc_get_card(1);
+	host = mmc_get_host(3);
+	card = me173x_mmc_get_card(3);
 	if (!host || !card) {
 		dev_err(&pdev->dev, "SDIO host/card not available\n");
 		return -ENODEV;
@@ -706,12 +712,12 @@ static int me173x_msdc_init_work_sdio(void *data)
 	me173x_combo_power_on();
 	pr_err("me173x-msdc-sdio: combo power on done\n");
 
-	err = mmc_init_host(host, 1);
+	err = mmc_init_host(host, 3);
 	if (err) {
-		dev_err(&pdev->dev, "mmc_init_host(1) failed %d\n", err);
+		dev_err(&pdev->dev, "mmc_init_host(3) failed %d\n", err);
 		return err;
 	}
-	pr_err("me173x-msdc-sdio: host1 init ok\n");
+	pr_err("me173x-msdc-sdio: host3 init ok\n");
 
 	memset(me173x_din_trans, 0, sizeof(me173x_din_trans));
 	memset(me173x_din_trans_send, 0, sizeof(me173x_din_trans_send));
@@ -732,7 +738,7 @@ static int me173x_msdc_init_work_sdio(void *data)
 				       me173x_din_high[b]);
 	}
 	if (err) {
-		dev_err(&pdev->dev, "mmc_init_card(1) failed %d\n", err);
+		dev_err(&pdev->dev, "mmc_init_card(3) failed %d\n", err);
 		return err;
 	}
 
@@ -927,17 +933,17 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 	dev->pdev = pdev;
 	dev->is_sdio = of_device_is_compatible(pdev->dev.of_node,
 					       "asus,me173x-msdc-sdio");
-	dev->host_id = dev->is_sdio ? 1 : 0;
+	dev->host_id = dev->is_sdio ? 3 : 0;
 	if (!dev->is_sdio)
 		me173x_dev_single = dev;
 	mutex_init(&dev->lock);
 
 	/* MSDC clock gate lives in PERI_PDN0_CLR (write bit to ungate):
-	 * MSDC0 bit 13, MSDC1 bit 14.
+	 * MSDC0 bit 13, MSDC3 (combo SDIO) bit 16.
 	 */
 	peri = devm_ioremap(&pdev->dev, 0x10003000, 0x1000);
 	if (peri)
-		writel(BIT(dev->is_sdio ? 14 : 13), peri + 0x10);
+		writel(BIT(dev->is_sdio ? 16 : 13), peri + 0x10);
 
 	if (dev->is_sdio) {
 		err = me173x_combo_pins_setup(&pdev->dev);

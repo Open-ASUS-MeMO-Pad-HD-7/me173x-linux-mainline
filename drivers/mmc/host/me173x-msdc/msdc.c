@@ -924,7 +924,7 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
     /* warning that interrupts are not enabled */
  //   WARN_ON((MSDC_READ32(MSDC_INTEN) & intrs) != intrs);
     while (((sts = MSDC_READ32(MSDC_INT)) & intrs) == 0) {
-        if (host->id == 1)
+        if (host->id == 3)
             me173x_sample_din(0);
         /* the registered IRQ handler may have
          * consumed and cleared the INT bits already; check its
@@ -951,7 +951,7 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
 void me173x_msdc_irq_handler(unsigned int irq)
 {
 	u32 intrs,sts;
-	int hid = (me173x_msdc1_irq >= 0 && (int)irq == me173x_msdc1_irq) ? 1 : 0;
+	int hid = (me173x_msdc1_irq >= 0 && (int)irq == me173x_msdc1_irq) ? 3 : 0;
 	struct mmc_host *host = mmc_get_host(hid); /* pick host by virq */
 	u32 base = host->base;
 	
@@ -1166,7 +1166,7 @@ int msdc_send_cmd(struct mmc_host *host, struct mmc_command *cmd)
     SDC_SEND_CMD(rawcmd, cmd->arg);
 
     /* Sample pads while the command bits shift out (host 1 only). */
-    if (host->id == 1) {
+    if (host->id == 3) {
         int k;
 
         for (k = 0; k < 300; k++)

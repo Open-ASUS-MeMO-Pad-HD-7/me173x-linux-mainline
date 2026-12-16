@@ -489,31 +489,47 @@ static void me173x_gpio_set_mode(int pin, int mode)
 	}
 }
 
-static void me173x_gpio_set_dir_out(int pin)
+/*
+ * Pins >= 114 may live in either GPIO block (vendor helpers are
+ * inconsistent here, and PMU176 dout readback was 0 with the
+ * GPIO0-only write while RST225 worked): write dir/dout/pull to
+ * the selected base, the other base (absolute indexing) and the
+ * GPIO1-relative indexing, then let readback markers show which
+ * block actually holds each pin.
+ */
+static void me173x_gpio_write3(int pin, unsigned int regoff, int set)
 {
 	void __iomem *base = me173x_gpio_base_for_pin(pin);
 	int pos = pin / 32;
 	int bit = pin % 32;
+	unsigned int mask = 1u << bit;
 
-	writel(1u << bit, base + pos * 16 + 4); /* DIR set */
+	writel(mask, base + regoff + pos * 16 + (set ? 4 : 8));
+	if (pin >= 114) {
+		int rpos = (pin - 114) / 32;
+		int rbit = (pin - 114) % 32;
+		void __iomem *obase = base == me173x_gpio0_base ?
+			me173x_gpio1_base : me173x_gpio0_base;
+
+		writel(mask, obase + regoff + pos * 16 + (set ? 4 : 8));
+		writel(1u << rbit,
+		       me173x_gpio1_base + regoff + rpos * 16 + (set ? 4 : 8));
+	}
+}
+
+static void me173x_gpio_set_dir_out(int pin)
+{
+	me173x_gpio_write3(pin, 0x000, 1); /* DIR set */
 }
 
 static void me173x_gpio_set_out(int pin, int val)
 {
-	void __iomem *base = me173x_gpio_base_for_pin(pin);
-	int pos = pin / 32;
-	int bit = pin % 32;
-
-	writel(1u << bit, base + 0x800 + pos * 16 + (val ? 4 : 8)); /* DOUT set/rst */
+	me173x_gpio_write3(pin, 0x800, val); /* DOUT set/rst */
 }
 
 static void me173x_gpio_pull_disable(int pin)
 {
-	void __iomem *base = me173x_gpio_base_for_pin(pin);
-	int pos = pin / 32;
-	int bit = pin % 32;
-
-	writel(1u << bit, base + 0x200 + pos * 16 + 8); /* PULLEN rst */
+	me173x_gpio_write3(pin, 0x200, 0); /* PULLEN rst */
 }
 
 static int me173x_combo_pins_setup(struct device *dev)
@@ -544,7 +560,7 @@ static int me173x_combo_pins_setup(struct device *dev)
 	/* Readback diagnostics: mode of MSDC1-block pins + PMU/RST state. */
 	{
 		unsigned int modes = 0, modes1 = 0, modes1r = 0;
-		unsigned int dout176, dout225;
+		unsigned int dout176, dout225, dout176_1, dout225_1;
 
 		for (pin = 160; pin <= 171; pin++) {
 			void __iomem *reg = me173x_gpio0_base +
@@ -569,8 +585,13 @@ static int me173x_combo_pins_setup(struct device *dev)
 				 (176 / 32) * 16) >> (176 % 32)) & 1;
 		dout225 = (readl(me173x_gpio_base_for_pin(225) + 0x800 +
 				 (225 / 32) * 16) >> (225 % 32)) & 1;
-		pr_err("me173x-msdc-sdio: pin modes 160-171 mask0=0x%x mask1=0x%x mask1r=0x%x PMU176 dout=%u RST225 dout=%u\n",
-		       modes, modes1, modes1r, dout176, dout225);
+		dout176_1 = (readl(me173x_gpio1_base + 0x800 +
+				   (176 / 32) * 16) >> (176 % 32)) & 1;
+		dout225_1 = (readl(me173x_gpio1_base + 0x800 +
+				   (225 / 32) * 16) >> (225 % 32)) & 1;
+		pr_err("me173x-msdc-sdio: pin modes 160-171 mask0=0x%x mask1=0x%x mask1r=0x%x PMU176 dout=%u/%u RST225 dout=%u/%u\n",
+		       modes, modes1, modes1r, dout176, dout176_1,
+		       dout225, dout225_1);
 	}
 	return 0;
 }
@@ -590,10 +611,14 @@ static void me173x_combo_power_on(void)
 	me173x_gpio_set_out(225, 1); /* RST high */
 	msleep(30); /* DFT_ON_STABLE_TIME */
 	msleep(100); /* ROM settle before SDIO enumeration */
-	pr_err("me173x-msdc-sdio: PMU176 dout=%u RST225 dout=%u (after power on)\n",
+	pr_err("me173x-msdc-sdio: PMU176 dout=%u/%u RST225 dout=%u/%u (after power on)\n",
 	       (readl(me173x_gpio_base_for_pin(176) + 0x800 +
 		      (176 / 32) * 16) >> (176 % 32)) & 1,
+	       (readl(me173x_gpio1_base + 0x800 +
+		      (176 / 32) * 16) >> (176 % 32)) & 1,
 	       (readl(me173x_gpio_base_for_pin(225) + 0x800 +
+		      (225 / 32) * 16) >> (225 % 32)) & 1,
+	       (readl(me173x_gpio1_base + 0x800 +
 		      (225 / 32) * 16) >> (225 % 32)) & 1);
 }
 

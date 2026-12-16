@@ -607,4 +607,24 @@ config ME173X_MODEM
 	  interfaces on top of a small WMT/STP transport.  Firmware is
 	  loaded from the linux-firmware-me173x package.
 
+
+config ME173X_CLK
+	bool "MT8125 CPU clock (ARMPLL) driver (ME173X)"
+	depends on ARCH_MEDIATEK
+	default y
+	help
+	  ARMPLL CPU clock provider for MT8125, used by cpufreq-dt.
+	  Registered after the USB logger on purpose (misc link order).
+
+config ME173X_SPM_REGULATOR
+	bool "MT8125 SPM core voltage regulator (ME173X)"
+	depends on ARCH_MEDIATEK
+	default y
+	select REGMAP_MMIO
+	help
+	  Core voltage regulator for MT8125 via the SPM DVS hardware
+	  (PMIC wrapper sequences the MT6320 buck).  Supplies the
+	  cpu-supply rail for cpufreq-dt.  Registered after the USB
+	  logger on purpose (misc link order).
+
 endmenu

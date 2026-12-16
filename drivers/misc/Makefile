@@ -72,4 +72,6 @@ obj-y				+= amd-sbi/
 obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_INTEL_SSEI)	+= issei/
 obj-$(CONFIG_ME173X_LOGGER) += me173x-logger/
+obj-$(CONFIG_ME173X_CLK) += me173x-clk/
+obj-$(CONFIG_ME173X_SPM_REGULATOR) += me173x-spm-regulator/
 obj-$(CONFIG_ME173X_MODEM) += me173x-modem/

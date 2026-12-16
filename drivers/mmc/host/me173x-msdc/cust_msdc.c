@@ -39,9 +39,9 @@ struct msdc_cust msdc_cap = {
     MSDC_CLKSRC_200MHZ, /* host clock source             */
     MSDC_SMPL_RISING,   /* command latch edge            */
     MSDC_SMPL_RISING,   /* data latch edge               */
-    2,                  /* clock pad driving             */
-    2,                  /* command pad driving           */
-    2,                  /* data pad driving              */
+    5,                  /* clock pad driving (stock LK board.c msdc1_hw) */
+    3,                  /* command pad driving           */
+    3,                  /* data pad driving              */
     8,                  /* data pins                     */
     0,                  /* data address offset           */
 

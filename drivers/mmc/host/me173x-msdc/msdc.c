@@ -111,14 +111,15 @@ extern int me173x_msdc1_irq; /* glue: virq of MSDC1 (SDIO), -1 if unused */
  * the code removed) from the glue driver.
  */
 #define ME173X_DIN_PIN_COUNT 240
-unsigned int me173x_din_trans[ME173X_DIN_PIN_COUNT];
+unsigned int me173x_din_trans[ME173X_DIN_PIN_COUNT]; /* wait-phase */
+unsigned int me173x_din_trans_send[ME173X_DIN_PIN_COUNT];
 unsigned long me173x_din_high[ME173X_DIN_PIN_COUNT];
 unsigned long me173x_din_samples;
 static u32 me173x_din_prev[15];
 static int me173x_din_first = 1;
 static void __iomem *me173x_din_base;
 
-static void me173x_sample_din(void)
+static void me173x_sample_din(int send_phase)
 {
     int wi, b;
 
@@ -140,8 +141,12 @@ static void me173x_sample_din(void)
 
             if ((w >> b) & 1)
                 me173x_din_high[idx]++;
-            if (((w ^ me173x_din_prev[wi]) >> b) & 1)
-                me173x_din_trans[idx]++;
+            if (((w ^ me173x_din_prev[wi]) >> b) & 1) {
+                if (send_phase)
+                    me173x_din_trans_send[idx]++;
+                else
+                    me173x_din_trans[idx]++;
+            }
         }
         me173x_din_prev[wi] = w;
     }
@@ -920,7 +925,7 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
  //   WARN_ON((MSDC_READ32(MSDC_INTEN) & intrs) != intrs);
     while (((sts = MSDC_READ32(MSDC_INT)) & intrs) == 0) {
         if (host->id == 1)
-            me173x_sample_din();
+            me173x_sample_din(0);
         /* the registered IRQ handler may have
          * consumed and cleared the INT bits already; check its
          * latched status too or completions get lost. */
@@ -1165,7 +1170,7 @@ int msdc_send_cmd(struct mmc_host *host, struct mmc_command *cmd)
         int k;
 
         for (k = 0; k < 300; k++)
-            me173x_sample_din();
+            me173x_sample_din(1);
     }
 
 end:

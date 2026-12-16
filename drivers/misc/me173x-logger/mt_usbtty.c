@@ -459,6 +459,7 @@ me173x_usb_alloc_urb (struct mt_dev *device, struct mt_ep *endpoint)
 int
 usbdl_init (void)
 {
+    pr_err("me173x-usb: usbdl_init enter\n");
     /* initialize usb variables */
     extern int usb_configured;
     usb_configured = 0;

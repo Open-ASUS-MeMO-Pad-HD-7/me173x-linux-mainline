@@ -60,10 +60,15 @@ volatile u32 me173x_flag_replay;
  */
 void mt_usb_phy_poweron (void)
 {
+	pr_err("me173x-logger: phy enter\n");
 	__raw_writeb (__raw_readb (PHY_REG (0x6b)) & ~0x04, PHY_REG (0x6b));
+	pr_err("me173x-logger: phy 6b done\n");
 	__raw_writeb (__raw_readb (PHY_REG (0x6e)) & ~0x01, PHY_REG (0x6e));
+	pr_err("me173x-logger: phy 6e done\n");
 	__raw_writeb (__raw_readb (PHY_REG (0x1c)) & ~0x80, PHY_REG (0x1c));
+	pr_err("me173x-logger: phy 1c done\n");
 	__raw_writeb (__raw_readb (PHY_REG (0x6a)) & ~0x04, PHY_REG (0x6a));
+	pr_err("me173x-logger: phy 6a done\n");
 	mdelay (1);
 }
 

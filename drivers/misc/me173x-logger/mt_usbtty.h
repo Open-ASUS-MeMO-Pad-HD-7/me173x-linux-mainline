@@ -43,8 +43,8 @@
 #include "mt_usbd.h"
 
 #define NUM_CONFIGS    1
-#define NUM_INTERFACES 2
-#define NUM_ENDPOINTS  3
+#define NUM_INTERFACES 4
+#define NUM_ENDPOINTS  6
 #define NUM_COMM_INTERFACES 1
 #define NUM_DATA_INTERFACES 1
 #define NUM_COMM_ENDPOINTS 1
@@ -67,6 +67,30 @@
 #define USBD_INT_IN_HS_PKTSIZE       64
 #define USBD_INT_IN_FS_PKTSIZE       64
 
+/* CDC ECM ethernet function (second function in the composite gadget):
+ * bulk pair on hardware EP2 (IN and OUT, musb bidirectional endpoint),
+ * interrupt IN on hardware EP5.
+ */
+#define USBD_ECM_OUT_ENDPOINT         2
+#define USBD_ECM_OUT_HS_PKTSIZE      512
+#define USBD_ECM_OUT_FS_PKTSIZE       64
+#define USBD_ECM_IN_ENDPOINT          2
+#define USBD_ECM_IN_HS_PKTSIZE       512
+#define USBD_ECM_IN_FS_PKTSIZE        64
+#define USBD_ECM_INT_ENDPOINT         5
+#define USBD_ECM_INT_HS_PKTSIZE       64
+#define USBD_ECM_INT_FS_PKTSIZE       64
+
+/* Indices into mt_usb_ep[] (1-based; 0 is EP0).  Order follows the
+ * fs/hs endpoint descriptor arrays in mt_usbtty.c.
+ */
+#define ME173X_EP_ACM_OUT		1
+#define ME173X_EP_ACM_IN		2
+#define ME173X_EP_ACM_INT		3
+#define ME173X_EP_ECM_OUT		4
+#define ME173X_EP_ECM_IN		5
+#define ME173X_EP_ECM_INT		6
+
 #define USBDL_DEVICE_CLASS	    0x02
 #define USBDL_DEVICE_SUBCLASS	0x00
 #define USBDL_DEVICE_PROTOCOL	0x00
@@ -87,6 +111,7 @@
 #define STR_CONFIG	 3
 #define STR_DATA_INTERFACE	 4
 #define STR_COMM_INTERFACE   5
+#define STR_MAC_ADDRESS      6
 
 /* timeout of usb enumeration to avoid system hang when enum fail */
 #define USB_ENUM_TIMEOUT            (CFG_USB_ENUM_TIMEOUT)
@@ -98,12 +123,12 @@
 
 extern struct urb *me173x_usb_alloc_urb (struct mt_dev *device,
                                   struct mt_ep *endpoint);
+extern struct mt_ep *me173x_get_ep (int idx);
 extern void config_usbtty (struct mt_dev *device);
 extern int mt_usbtty_tstc (void);
 extern int mt_usbtty_getc (void);
 extern int mt_usbtty_getcn (int count, char *buf);
 extern void mt_usbtty_putc (const char c, int flush);
-extern int mt_usbtty_read_nowait (char *buf, int max);
 extern void mt_usbtty_putcn (int count, char *buf, int flush);
 extern void mt_usbtty_puts (const char *str);
 extern int mt_usbtty_query_data_size (void);

@@ -75,11 +75,17 @@ static struct mt_altsetting
 static struct mt_intf mt_usb_comm_interface[NUM_COMM_INTERFACES];
 static struct mt_altsetting
     mt_usb_comm_alternate_interface[NUM_COMM_INTERFACES];
+static struct mt_intf mt_ecm_comm_interface[1];
+static struct mt_altsetting
+    mt_ecm_comm_alternate_interface[1];
+static struct mt_intf mt_ecm_data_interface[1];
+static struct mt_altsetting
+    mt_ecm_data_alternate_interface[1];
 static struct mt_ep mt_usb_ep[NUM_ENDPOINTS + 1];       /* one extra for control endpoint */
 u16 serialstate;
 
-struct urb mt6573_tx_urb;
-struct urb mt6573_rx_urb;
+static struct urb mt6573_tx_urbs[NUM_ENDPOINTS + 2];
+static struct urb mt6573_rx_urbs[NUM_ENDPOINTS + 2];
 struct urb mt6573_ep0_urb;
 
 #define RX_ENDPOINT 1
@@ -99,6 +105,7 @@ static u8 product[2 + 2 * (sizeof (USBD_PRODUCT_NAME) - 1)];
 static u8 configuration[2 + 2 * (sizeof (USBD_CONFIGURATION_STR) - 1)];
 static u8 dataInterface[2 + 2 * (sizeof (USBD_DATA_INTERFACE_STR) - 1)];
 static u8 commInterface[2 + 2 * (sizeof (USBD_COMM_INTERFACE_STR) - 1)];
+static u8 macAddress[2 + 2 * (sizeof ("02504D450100") - 1)];
 
 static struct string_descriptor *usbtty_string_table[] = {
     (struct string_descriptor *) language,
@@ -107,6 +114,7 @@ static struct string_descriptor *usbtty_string_table[] = {
     (struct string_descriptor *) configuration,
     (struct string_descriptor *) dataInterface,
     (struct string_descriptor *) commInterface,
+    (struct string_descriptor *) macAddress,
 };
 
 /* device descriptor */
@@ -146,10 +154,11 @@ static struct configuration_descriptor config_descriptors[NUM_CONFIGS] = {
      USB_DESCRIPTOR_TYPE_CONFIGURATION,
      (sizeof (struct configuration_descriptor) * NUM_CONFIGS) +
      (sizeof (struct interface_descriptor) * NUM_INTERFACES) +
-     (sizeof (struct cdcacm_class_header_function_descriptor)) +
+     (sizeof (struct cdcacm_class_header_function_descriptor) * 2) +
      (sizeof (struct cdcacm_class_abstract_control_descriptor)) +
-     (sizeof (struct cdcacm_class_union_function_descriptor)) +
+     (sizeof (struct cdcacm_class_union_function_descriptor) * 2) +
      (sizeof (struct cdcacm_class_call_management_descriptor)) +
+     (sizeof (struct cdc_ecm_functional_descriptor)) +
      (sizeof (struct endpoint_descriptor) * NUM_ENDPOINTS),
      NUM_INTERFACES,
      1,
@@ -182,6 +191,26 @@ static struct interface_descriptor interface_descriptors[NUM_INTERFACES] = {
      USBDL_COMM_INTERFACE_SUBCLASS,
      USBDL_COMM_INTERFACE_PROTOCOL,
      STR_COMM_INTERFACE},
+    {
+     sizeof (struct interface_descriptor),
+     USB_DESCRIPTOR_TYPE_INTERFACE,
+     2,
+     0,
+     1,
+     0x02, /* CDC communication */
+     0x06, /* ECM subclass */
+     0x00,
+     0},
+    {
+     sizeof (struct interface_descriptor),
+     USB_DESCRIPTOR_TYPE_INTERFACE,
+     3,
+     0,
+     2,
+     USBDL_DATA_INTERFACE_CLASS,
+     USBDL_DATA_INTERFACE_SUBCLASS,
+     USBDL_DATA_INTERFACE_PROTOCOL,
+     0},
 };
 
 static struct cdcacm_class_header_function_descriptor
@@ -216,6 +245,25 @@ struct cdcacm_class_call_management_descriptor call_management_descriptor = {
     0x00,
 };
 
+static struct cdcacm_class_union_function_descriptor
+    ecm_union_function_descriptor = {
+    0x05,
+    0x24,
+    0x06,                       /* 0x06 for union functional descriptor */
+    0x02,                       /* master: ECM comm interface */
+    0x03,                       /* slave: ECM data interface */
+};
+
+static struct cdc_ecm_functional_descriptor ethernet_functional_descriptor = {
+    0x0d,                       /* bFunctionLength */
+    0x24,                       /* CS_INTERFACE */
+    0x0f,                       /* ECM subtype */
+    STR_MAC_ADDRESS,            /* iMACAddress */
+    0x00,                       /* bmEthernetStatistics: none */
+    1514,                       /* wMaxSegmentSize */
+    {0, 0, 0, 0, 0, 0},
+};
+
 static struct endpoint_descriptor hs_ep_descriptors[NUM_ENDPOINTS] = {
     {
      sizeof (struct endpoint_descriptor),
@@ -239,6 +287,27 @@ static struct endpoint_descriptor hs_ep_descriptors[NUM_ENDPOINTS] = {
      USBD_INT_IN_HS_PKTSIZE,
      0x10                       /* polling interval is every 16 frames */
      },
+    {
+     sizeof (struct endpoint_descriptor),
+     USB_DESCRIPTOR_TYPE_ENDPOINT,
+     USBD_ECM_OUT_ENDPOINT | USB_DIR_OUT,
+     USB_EP_XFER_BULK,
+     USBD_ECM_OUT_HS_PKTSIZE,
+     0},
+    {
+     sizeof (struct endpoint_descriptor),
+     USB_DESCRIPTOR_TYPE_ENDPOINT,
+     USBD_ECM_IN_ENDPOINT | USB_DIR_IN,
+     USB_EP_XFER_BULK,
+     USBD_ECM_IN_HS_PKTSIZE,
+     0},
+    {
+     sizeof (struct endpoint_descriptor),
+     USB_DESCRIPTOR_TYPE_ENDPOINT,
+     USBD_ECM_INT_ENDPOINT | USB_DIR_IN,
+     USB_EP_XFER_INT,
+     USBD_ECM_INT_HS_PKTSIZE,
+     0x10},
 };
 
 static struct endpoint_descriptor fs_ep_descriptors[NUM_ENDPOINTS] = {
@@ -264,6 +333,27 @@ static struct endpoint_descriptor fs_ep_descriptors[NUM_ENDPOINTS] = {
      USBD_INT_IN_FS_PKTSIZE,
      0x10                       /* polling interval is every 16 frames */
      },
+    {
+     sizeof (struct endpoint_descriptor),
+     USB_DESCRIPTOR_TYPE_ENDPOINT,
+     USBD_ECM_OUT_ENDPOINT | USB_DIR_OUT,
+     USB_EP_XFER_BULK,
+     USBD_ECM_OUT_FS_PKTSIZE,
+     0},
+    {
+     sizeof (struct endpoint_descriptor),
+     USB_DESCRIPTOR_TYPE_ENDPOINT,
+     USBD_ECM_IN_ENDPOINT | USB_DIR_IN,
+     USB_EP_XFER_BULK,
+     USBD_ECM_IN_FS_PKTSIZE,
+     0},
+    {
+     sizeof (struct endpoint_descriptor),
+     USB_DESCRIPTOR_TYPE_ENDPOINT,
+     USBD_ECM_INT_ENDPOINT | USB_DIR_IN,
+     USB_EP_XFER_INT,
+     USBD_ECM_INT_FS_PKTSIZE,
+     0x10},
 };
 
 static struct endpoint_descriptor
@@ -278,6 +368,17 @@ static struct endpoint_descriptor
 };
 
 static struct endpoint_descriptor
+    *hs_ecm_comm_ep_descriptor_ptrs[1] = {
+    &(hs_ep_descriptors[5]),
+};
+
+static struct endpoint_descriptor
+    *hs_ecm_data_ep_descriptor_ptrs[2] = {
+    &(hs_ep_descriptors[4]),
+    &(hs_ep_descriptors[3]),
+};
+
+static struct endpoint_descriptor
     *fs_data_ep_descriptor_ptrs[NUM_DATA_ENDPOINTS] = {
     &(fs_ep_descriptors[0]),
     &(fs_ep_descriptors[1]),
@@ -286,6 +387,17 @@ static struct endpoint_descriptor
 static struct endpoint_descriptor
     *fs_comm_ep_descriptor_ptrs[NUM_COMM_ENDPOINTS] = {
     &(fs_ep_descriptors[2]),
+};
+
+static struct endpoint_descriptor
+    *fs_ecm_comm_ep_descriptor_ptrs[1] = {
+    &(fs_ep_descriptors[5]),
+};
+
+static struct endpoint_descriptor
+    *fs_ecm_data_ep_descriptor_ptrs[2] = {
+    &(fs_ep_descriptors[4]),
+    &(fs_ep_descriptors[3]),
 };
 
 
@@ -312,9 +424,11 @@ me173x_usb_alloc_urb (struct mt_dev *device, struct mt_ep *endpoint)
     struct urb *urb;
     int ep_num = 0;
     int dir = 0;
+    int idx = 0;
 
     ep_num = endpoint->endpoint_address & USB_EP_NUM_MASK;
     dir = endpoint->endpoint_address & USB_EP_DIR_MASK;
+    idx = (int)(endpoint - mt_usb_ep);
 
     if (ep_num == 0)
       {
@@ -322,11 +436,11 @@ me173x_usb_alloc_urb (struct mt_dev *device, struct mt_ep *endpoint)
       }
     else if (dir)
       {                         // tx
-          urb = &mt6573_tx_urb;
+          urb = &mt6573_tx_urbs[idx];
       }
     else
       {                         // rx
-          urb = &mt6573_rx_urb;
+          urb = &mt6573_rx_urbs[idx];
       }
 
     memset (urb, 0, sizeof (struct urb));
@@ -389,6 +503,11 @@ usbdl_init (void)
     string->bDescriptorType = USB_DESCRIPTOR_TYPE_STRING;
     str2wide (USBD_COMM_INTERFACE_STR, string->wData);
 
+    string = (struct string_descriptor *) macAddress;
+    string->bLength = sizeof (macAddress);
+    string->bDescriptorType = USB_DESCRIPTOR_TYPE_STRING;
+    str2wide ("02504D450100", string->wData);
+
     /* Now, initialize the string table for ep0 handling */
     usb_string_table = usbtty_string_table;
 
@@ -411,6 +530,8 @@ usbdl_init (void)
 
     mt_usb_interface[0] = mt_usb_data_interface;
     mt_usb_interface[1] = mt_usb_comm_interface;
+    mt_usb_interface[2] = mt_ecm_comm_interface;
+    mt_usb_interface[3] = mt_ecm_data_interface;
 
     /* data interface instance */
     memset (mt_usb_data_interface, 0,
@@ -450,6 +571,38 @@ usbdl_init (void)
     mt_usb_comm_alternate_interface->endpoints = NUM_COMM_ENDPOINTS;
     mt_usb_comm_alternate_interface->endpoints_descriptor_array =
         fs_comm_ep_descriptor_ptrs;
+
+    /* ECM communication interface instance */
+    memset (mt_ecm_comm_interface, 0, sizeof (mt_ecm_comm_interface));
+    mt_ecm_comm_interface->alternates = 1;
+    mt_ecm_comm_interface->altsetting_array = mt_ecm_comm_alternate_interface;
+
+    memset (mt_ecm_comm_alternate_interface, 0,
+            sizeof (mt_ecm_comm_alternate_interface));
+    mt_ecm_comm_alternate_interface->interface_descriptor =
+        &interface_descriptors[2];
+    mt_ecm_comm_alternate_interface->header_function_descriptor =
+        &header_function_descriptor;
+    mt_ecm_comm_alternate_interface->union_function_descriptor =
+        &ecm_union_function_descriptor;
+    mt_ecm_comm_alternate_interface->ethernet_functional_descriptor =
+        &ethernet_functional_descriptor;
+    mt_ecm_comm_alternate_interface->endpoints = 1;
+    mt_ecm_comm_alternate_interface->endpoints_descriptor_array =
+        fs_ecm_comm_ep_descriptor_ptrs;
+
+    /* ECM data interface instance */
+    memset (mt_ecm_data_interface, 0, sizeof (mt_ecm_data_interface));
+    mt_ecm_data_interface->alternates = 1;
+    mt_ecm_data_interface->altsetting_array = mt_ecm_data_alternate_interface;
+
+    memset (mt_ecm_data_alternate_interface, 0,
+            sizeof (mt_ecm_data_alternate_interface));
+    mt_ecm_data_alternate_interface->interface_descriptor =
+        &interface_descriptors[3];
+    mt_ecm_data_alternate_interface->endpoints = 2;
+    mt_ecm_data_alternate_interface->endpoints_descriptor_array =
+        fs_ecm_data_ep_descriptor_ptrs;
 
     /* endpoint instances */
     memset (&mt_usb_ep[0], 0, sizeof (struct mt_ep));
@@ -622,6 +775,10 @@ enable_highspeed (void)
         hs_data_ep_descriptor_ptrs;
     mt_usb_comm_alternate_interface->endpoints_descriptor_array =
         hs_comm_ep_descriptor_ptrs;
+    mt_ecm_comm_alternate_interface->endpoints_descriptor_array =
+        hs_ecm_comm_ep_descriptor_ptrs;
+    mt_ecm_data_alternate_interface->endpoints_descriptor_array =
+        hs_ecm_data_ep_descriptor_ptrs;
 
     for (i = 1; i <= NUM_ENDPOINTS; i++)
       {
@@ -652,6 +809,14 @@ config_usbtty (struct mt_dev *device)
     usb_configured = 1;
     USB_FLAG_CONFIGURED = 1;
     mt_usb_device->max_endpoints = NUM_ENDPOINTS + 1;
+    /* FIFO RAM layout inherited from UEFI: EP1 OUT/IN (512 B each at HS)
+     * and EP3 INT (64 B) occupy offsets 512..1600; program the new ECM
+     * endpoints after them (see mt_setup_ep guard in mt_usbd.c).
+     */
+    {
+        extern u32 fifo_addr;
+        fifo_addr = 1600;
+    }
     for (i = 0; i <= NUM_ENDPOINTS; i++)
       {
           mt_setup_ep (mt_usb_device, mt_usb_ep[i].endpoint_address & (~USB_DIR_IN), &mt_usb_ep[i]);
@@ -847,14 +1012,10 @@ mt_usbtty_putcn (int count, char *buf, int flush)
     return;
 }
 
-/* Non-blocking drain for the kernel tty glue (me173x-logger.c):
- * returns up to @max already-received bytes without polling. */
-int
-mt_usbtty_read_nowait (char *buf, int max)
+struct mt_ep *
+me173x_get_ep (int idx)
 {
-    if (usb_input_buffer.size <= 0)
-        return 0;
-    return buf_pop (&usb_input_buffer, buf, max);
+    return &mt_usb_ep[idx];
 }
 
 void

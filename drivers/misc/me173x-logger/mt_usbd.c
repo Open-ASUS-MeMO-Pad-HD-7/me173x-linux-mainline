@@ -296,6 +296,16 @@ struct urb *urb, int max, int descriptor_type, int index)
                                 max);
                         }
 
+                        if (altsetting->ethernet_functional_descriptor)
+                        {
+                            copy_desc (urb,
+                                altsetting->
+                                ethernet_functional_descriptor,
+                                sizeof (struct
+                                cdc_ecm_functional_descriptor),
+                                max);
+                        }
+
                         /* iterate across endpoints for this alternate interface */
                         for (endpoint = 0;
                             endpoint < altsetting->endpoints; endpoint++)
@@ -487,6 +497,17 @@ static int ep0_class_setup (struct urb *urb)
         case CDCACM_REQ_SEND_BREAK:
             /* do nothing */
             USB_LOG ("CDC ACM Request: SEND_BREAK\n");
+            break;
+        /* CDC ECM requests (host cdc_ether): accept and drain/ack */
+        case 0x40: /* SET_ETHERNET_MULTICAST_FILTERS */
+        case 0x41: /* SET_ETHERNET_POWER_MANAGEMENT */
+        case 0x43: /* SET_ETHERNET_PACKET_FILTER */
+            ep0_state = EP0_RX;
+            break;
+        case 0x42: /* GET_ETHERNET_STATISTICS */
+            memset (urb->buffer, 0, 8);
+            urb->actual_length = 8;
+            ep0_state = EP0_TX;
             break;
         default:
             return -1;
@@ -1016,6 +1037,7 @@ static void mt_udc_epx_handler (u8 ep_num, u8 dir)
 
             //printf("mt_read_fifo, start\n");
             count = mt_read_fifo (endpoint);
+            endpoint->last = count; /* ME173X: last RX packet size (ECM frame end detect) */
             //printf("mt_read_fifo, end\n");
 
             USB_LOG ("EP%d(RX), count = %d\n", ep_num, count);
@@ -1306,8 +1328,12 @@ void mt_setup_ep (struct mt_dev *device, unsigned int ep, struct mt_ep *endpoint
     if (ep == 0)
         return;
 
-    /* The first module configured the FIFOs; later modules must not disturb them. */
-    if (USB_FLAG_HW_READY)
+    /* UEFI already programmed EP1 (ACM bulk pair) and EP3 (ACM int);
+     * only program the additional ECM endpoints (EP2 bulk, EP5 int),
+     * whose FIFO addresses follow the inherited layout (config_usbtty
+     * in mt_usbtty.c positions fifo_addr after the ACM allocations).
+     */
+    if (USB_FLAG_HW_READY && (ep == 1 || ep == 3))
         return;
 
     index = __raw_readb (INDEX);

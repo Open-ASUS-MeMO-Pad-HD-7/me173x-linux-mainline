@@ -118,7 +118,7 @@ struct device_request
     u16 wLength;
 } __attribute__ ((packed));
 
-#define URB_BUF_SIZE 512
+#define URB_BUF_SIZE 2048
 
 struct urb
 {
@@ -163,6 +163,8 @@ struct mt_altsetting
     struct cdcacm_class_union_function_descriptor *union_function_descriptor;
     struct cdcacm_class_call_management_descriptor
         *call_management_descriptor;
+    struct cdc_ecm_functional_descriptor
+        *ethernet_functional_descriptor;
     int endpoints;
     struct endpoint_descriptor **endpoints_descriptor_array;
 };
@@ -307,5 +309,16 @@ struct cdcacm_class_union_function_descriptor
     u8 bMasterInterface;
     u8 bSlaveInterface0;
 };                              //__attribute__ ((packed));
+
+struct cdc_ecm_functional_descriptor
+{
+    u8 bFunctionLength;
+    u8 bDescriptorType;
+    u8 bDescriptorSubtype;
+    u8 iMACAddress;
+    u8 bmEthernetStatistics;
+    u16 wMaxSegmentSize;
+    u8 reserved[6];
+} __attribute__ ((packed));
 
 #endif

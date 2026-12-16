@@ -165,8 +165,10 @@ static int me173x_tty_open(struct tty_struct *tty, struct file *filp)
 {
 	int ret = tty_port_open(&me173x_tty_port, tty, filp);
 
-	if (!ret)
+	if (!ret) {
 		me173x_tty_is_open = true;
+		pr_info("me173x-tty: open\n");
+	}
 	return ret;
 }
 
@@ -174,12 +176,19 @@ static void me173x_tty_close(struct tty_struct *tty, struct file *filp)
 {
 	tty_port_close(&me173x_tty_port, tty, filp);
 	me173x_tty_is_open = false;
+	pr_info("me173x-tty: close\n");
 }
 
 static ssize_t me173x_tty_write(struct tty_struct *tty, const u8 *buf,
 				size_t count)
 {
 	int written = 0;
+	static bool logged;
+
+	if (!logged) {
+		logged = true;
+		pr_info("me173x-tty: first write %d bytes\n", count);
+	}
 
 	while (written < count) {
 		unsigned int n;
@@ -321,6 +330,7 @@ static int me173x_tty_register(void)
 	}
 
 	me173x_tty_driver = drv;
+	pr_info("me173x-tty: registered %s\n", dev_name(dev));
 	return 0;
 }
 

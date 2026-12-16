@@ -60,10 +60,17 @@ static int me173x_spm_get_voltage_sel(struct regulator_dev *rdev)
 {
 	struct me173x_spm_reg *reg = rdev_get_drvdata(rdev);
 	u32 level = readl(reg->regs + ME173X_SPM_AP_DVFS_CON_SET) & 0x7;
+	static const int level_to_sel[] = { 3, 2, 1, 0, 0 };
 
-	if (level > 3)
-		return -EINVAL;
-	return 3 - level;
+	/*
+	 * Boot level can be 4 (5-level PTP mapping, 950 mV) or the
+	 * register can read back all-ones before the PMIC wrapper is
+	 * touched.  Never fail registration for that: clamp to the
+	 * nearest sane selector instead.
+	 */
+	if (level > 4)
+		return 2; /* assume 1150 mV boot OPP */
+	return level_to_sel[level];
 }
 
 static int me173x_spm_list_voltage(struct regulator_dev *rdev,
@@ -126,6 +133,9 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 	reg->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(reg->regs))
 		return PTR_ERR(reg->regs);
+
+	pr_err("me173x-spm: dvfs_con raw=0x%x\n",
+	       readl(reg->regs + ME173X_SPM_AP_DVFS_CON_SET));
 
 	config.dev = dev;
 	config.of_node = dev->of_node;

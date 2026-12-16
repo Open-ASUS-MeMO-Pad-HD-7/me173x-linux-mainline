@@ -457,9 +457,11 @@ static void __iomem *me173x_gpio_base_for_pin(int pin)
 
 static void me173x_gpio_set_mode(int pin, int mode)
 {
-	/* Mode registers for all pins live in the GPIO0 block (the
-	 * vendor mt_set_gpio_mode_chip() always uses gpio_obj there,
-	 * unlike dir/dout/pull which select GPIO1 for pins 114..169).
+	/* Vendor mt_set_gpio_mode_chip() always uses the GPIO0 block
+	 * for mode registers.  Pins 168..171 did not stick there in
+	 * practice (readback mask 0), so also write the GPIO1 block
+	 * for pins >= 114 and let the readback show which one holds
+	 * the mode bits for the upper pins.
 	 */
 	void __iomem *reg = me173x_gpio0_base + 0xC00 + (pin / 16) * 16;
 	int bit = (pin % 16) * 2;
@@ -468,6 +470,15 @@ static void me173x_gpio_set_mode(int pin, int mode)
 	v &= ~(3u << bit);
 	v |= (u32)mode << bit;
 	writel(v, reg);
+
+	if (pin >= 114) {
+		void __iomem *reg1 = me173x_gpio1_base + 0xC00 + (pin / 16) * 16;
+
+		v = readl(reg1);
+		v &= ~(3u << bit);
+		v |= (u32)mode << bit;
+		writel(v, reg1);
+	}
 }
 
 static void me173x_gpio_set_dir_out(int pin)
@@ -524,23 +535,28 @@ static int me173x_combo_pins_setup(struct device *dev)
 
 	/* Readback diagnostics: mode of MSDC1-block pins + PMU/RST state. */
 	{
-		unsigned int modes = 0;
+		unsigned int modes = 0, modes1 = 0;
 		unsigned int dout176, dout225;
 
 		for (pin = 160; pin <= 171; pin++) {
 			void __iomem *reg = me173x_gpio0_base +
 				0xC00 + (pin / 16) * 16;
+			void __iomem *reg1 = me173x_gpio1_base +
+				0xC00 + (pin / 16) * 16;
 			unsigned int m = (readl(reg) >> ((pin % 16) * 2)) & 3;
+			unsigned int m1 = (readl(reg1) >> ((pin % 16) * 2)) & 3;
 
 			if (m == 1)
 				modes |= 1u << (pin - 160);
+			if (m1 == 1)
+				modes1 |= 1u << (pin - 160);
 		}
 		dout176 = (readl(me173x_gpio_base_for_pin(176) + 0x800 +
 				 (176 / 32) * 16) >> (176 % 32)) & 1;
 		dout225 = (readl(me173x_gpio_base_for_pin(225) + 0x800 +
 				 (225 / 32) * 16) >> (225 % 32)) & 1;
-		pr_err("me173x-msdc-sdio: pin modes 160-171 mask=0x%x PMU176 dout=%u RST225 dout=%u\n",
-		       modes, dout176, dout225);
+		pr_err("me173x-msdc-sdio: pin modes 160-171 mask0=0x%x mask1=0x%x PMU176 dout=%u RST225 dout=%u\n",
+		       modes, modes1, dout176, dout225);
 	}
 	return 0;
 }

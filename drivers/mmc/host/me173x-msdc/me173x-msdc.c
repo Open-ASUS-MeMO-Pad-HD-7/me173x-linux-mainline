@@ -548,6 +548,13 @@ static int me173x_combo_pins_setup(struct device *dev)
 	 */
 	for (pin = 160; pin <= 171; pin++)
 		me173x_gpio_set_mode(pin, 1);
+	/* MSDC3 candidate block (DCT mode01, pull-up): sampler showed
+	 * activity on 228/229 during host3 commands.
+	 */
+	for (pin = 226; pin <= 231; pin++) {
+		me173x_gpio_set_mode(pin, 1);
+		me173x_gpio_pull_enable(pin, 1);
+	}
 	me173x_gpio_set_mode(180, 1);
 	me173x_gpio_pull_enable(180, 1); /* pull-up */
 	me173x_gpio_set_mode(181, 1);

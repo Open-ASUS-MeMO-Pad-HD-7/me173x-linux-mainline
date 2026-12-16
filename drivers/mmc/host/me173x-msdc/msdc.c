@@ -104,37 +104,54 @@ static volatile u32 g_int_status[MSDC_MAX_NUM]; /* per-host IRQ latch (set by IR
 extern int me173x_msdc1_irq; /* glue: virq of MSDC1 (SDIO), -1 if unused */
 
 /* Temporary SDIO pad diagnostics: count DIN transitions on GPIO
- * pins 160..171 sampled inside the command wait loop for host 1.
- * The CLK pad identifies itself by toggling during commands.
- * Counters are read (and the code removed) from the glue driver.
+ * pins 128..191 sampled inside the command send/wait paths for
+ * host 1.  The CLK and CMD pads identify themselves by toggling
+ * during commands, wherever they actually are.  Counters are read
+ * (and the code removed) from the glue driver.
  */
-unsigned int me173x_din_trans[12];
-unsigned long me173x_din_high[12];
+#define ME173X_DIN_PIN_BASE 128
+#define ME173X_DIN_PIN_COUNT 64
+unsigned int me173x_din_trans[ME173X_DIN_PIN_COUNT];
+unsigned long me173x_din_high[ME173X_DIN_PIN_COUNT];
 unsigned long me173x_din_samples;
-static u32 me173x_din_prev;
+static u32 me173x_din_prev[4];
 static int me173x_din_first = 1;
 static void __iomem *me173x_din_base;
 
 static void me173x_sample_din(void)
 {
-    u32 w;
-    int b;
+    int wi, b;
 
     if (!me173x_din_base)
         me173x_din_base = (void __iomem *)me173x_msdc_ioremap(0x10005000);
-    w = MSDC_READ32((u32)(me173x_din_base + 0xA00 + 10 * 16));
-    if (me173x_din_first) {
-        me173x_din_prev = w;
-        me173x_din_first = 0;
-    }
-    for (b = 0; b < 12; b++) {
-        if ((w >> b) & 1)
-            me173x_din_high[b]++;
-        if (((w ^ me173x_din_prev) >> b) & 1)
-            me173x_din_trans[b]++;
+    for (wi = 0; wi < 4; wi++) {
+        u32 w = MSDC_READ32((u32)(me173x_din_base + 0xA00 +
+            (ME173X_DIN_PIN_BASE / 16 + wi) * 16));
+
+        if (me173x_din_first && wi == 0) {
+            int j;
+
+            for (j = 0; j < 4; j++)
+                me173x_din_prev[j] = MSDC_READ32((u32)(me173x_din_base +
+                    0xA00 + (ME173X_DIN_PIN_BASE / 16 + j) * 16));
+            me173x_din_first = 0;
+        }
+        for (b = 0; b < 16; b++) {
+            int idx = wi * 16 + b;
+
+            if ((w >> b) & 1)
+                me173x_din_high[idx]++;
+            if (((w ^ me173x_din_prev[wi]) >> b) & 1)
+                me173x_din_trans[idx]++;
+        }
+        me173x_din_prev[wi] = w;
     }
     me173x_din_samples++;
-    me173x_din_prev = w;
+    /* Jitter the sample phase so a steady poll loop cannot alias
+     * a periodic SCLK into a constant level.
+     */
+    if ((me173x_din_samples & 0x3f) == 0)
+        udelay(3);
 }
 void msdc_dump_card_status(u32 card_status)
 {
@@ -1143,6 +1160,14 @@ int msdc_send_cmd(struct mmc_host *host, struct mmc_command *cmd)
     }
     
     SDC_SEND_CMD(rawcmd, cmd->arg);
+
+    /* Sample pads while the command bits shift out (host 1 only). */
+    if (host->id == 1) {
+        int k;
+
+        for (k = 0; k < 2000; k++)
+            me173x_sample_din();
+    }
 
 end:
     cmd->error = error;

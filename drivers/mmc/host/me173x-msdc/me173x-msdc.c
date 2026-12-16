@@ -645,8 +645,8 @@ static void me173x_combo_power_on(void)
 	}
 }
 
-extern unsigned int me173x_din_trans[12];
-extern unsigned long me173x_din_high[12];
+extern unsigned int me173x_din_trans[64];
+extern unsigned long me173x_din_high[64];
 extern unsigned long me173x_din_samples;
 
 static int me173x_msdc_init_work_sdio(void *data)
@@ -682,12 +682,14 @@ static int me173x_msdc_init_work_sdio(void *data)
 	{
 		int b;
 
-		pr_err("me173x-msdc-sdio: DIN inline sampling: samples=%lu\n",
+		pr_err("me173x-msdc-sdio: DIN wide sampling: samples=%lu\n",
 		       me173x_din_samples);
-		for (b = 0; b < 12; b++)
-			pr_err("me173x-msdc-sdio: pin %d transitions=%u high=%lu\n",
-			       160 + b, me173x_din_trans[b],
-			       me173x_din_high[b]);
+		for (b = 0; b < 64; b++)
+			if (me173x_din_trans[b] ||
+			    (me173x_din_high[b] && me173x_din_high[b] < me173x_din_samples))
+				pr_err("me173x-msdc-sdio: pin %d transitions=%u high=%lu\n",
+				       128 + b, me173x_din_trans[b],
+				       me173x_din_high[b]);
 	}
 	if (err) {
 		dev_err(&pdev->dev, "mmc_init_card(1) failed %d\n", err);

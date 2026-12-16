@@ -1,0 +1,697 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * me173x-msdc - MT6589 MSDC0 eMMC host driver for ASUS ME173X.
+ *
+ * Kernel port of the proven LK MSDC stack from Me173xMsdcDxe (UEFI):
+ * same register programming, clock setup and card initialisation.
+ * The host is exposed as a plain block device ("mmcblk0") covering
+ * the PMT USRDATA partition, so the kernel's MBR partition scan
+ * finds the FAT boot partition and the ext4 rootfs inside it.
+ */
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/io.h>
+#include <linux/slab.h>
+#include <linux/delay.h>
+#include <linux/vmalloc.h>
+#include <linux/blk-mq.h>
+#include <linux/blkdev.h>
+#include <linux/hdreg.h>
+#include <linux/kthread.h>
+#include <linux/interrupt.h>
+#include <linux/dma-mapping.h>
+#include <asm/cacheflush.h>
+#include <linux/sched.h>
+#include <linux/string.h>
+#include <linux/stdarg.h>
+
+#include "kernel/event.h"
+#include "mt_partition.h"
+
+/*
+ * LK stack headers.  These define their own struct mmc_host /
+ * mmc_card / mmc_command types; do not include <linux/mmc/*.h> here.
+ */
+#include <platform/msdc.h>
+#include <platform/mmc_core.h>
+
+/* LK environment functions (implemented below, as in LkEnv.c). */
+void *malloc(UINTN Size);
+void free(void *p);
+int printf(const char *Fmt, ...);
+void dprintf(int Level, const char *Fmt, ...);
+
+/* ------------------------------------------------------------------ */
+/* LK environment layer (kernel equivalents of LkEnv.c)                */
+/* ------------------------------------------------------------------ */
+
+void *malloc(UINTN Size)
+{
+	return kmalloc(Size, GFP_KERNEL);
+}
+
+unsigned long me173x_io_base_va;
+
+static struct me173x_msdc_dev *me173x_dev_single;
+
+void arch_clean_invalidate_cache_range(void *buf, unsigned long len)
+{
+	__cpuc_flush_dcache_area(buf, len);
+}
+
+unsigned long me173x_msdc_ioremap(unsigned long phys)
+{
+	void __iomem *va = ioremap(phys, 0x10000);
+
+	return va ? (unsigned long)va : phys;
+}
+
+#undef udelay
+#undef mdelay
+
+void udelay(unsigned long us)
+{
+	u64 start = ktime_get_ns();
+
+	while (ktime_get_ns() - start < (u64)us * 1000ULL)
+		cpu_relax();
+}
+
+void mdelay(unsigned long ms)
+{
+	if (ms >= 10)
+		msleep(ms);
+	else
+		udelay(ms * 1000);
+}
+
+void free(void *p)
+{
+	kfree(p);
+}
+
+static int lk_vprintf(const char *Fmt, va_list Marker)
+{
+	char buf[1024];
+	int len;
+
+	len = vsnprintf(buf, sizeof(buf), Fmt, Marker);
+	if (len > 0)
+		printk(KERN_INFO "%s", buf);
+	return len;
+}
+
+/*
+ * 64-bit division helper for LK code (kernel avoids __aeabi_uldivmod
+ * in most code paths; provide it from div64 helpers).
+ */
+unsigned long long __aeabi_uldivmod(unsigned long long n,
+				    unsigned long long d,
+				    unsigned long long *r)
+{
+	u64 rem = 0;
+	u64 q = div64_u64_rem(n, d, &rem);
+
+	if (r)
+		*r = rem;
+	return q;
+}
+
+/* eMMC GP-partition address translation is unused (USER partition
+ * only); returning error makes callers fall back to identity mapping.
+ */
+int virt_to_phys_addr(void *tbl, void *virt, void *phys)
+{
+	(void)tbl;
+	(void)virt;
+	(void)phys;
+	return -1;
+}
+
+int printf(const char *Fmt, ...)
+{
+	va_list Marker;
+	int Length;
+
+	va_start(Marker, Fmt);
+	Length = lk_vprintf(Fmt, Marker);
+	va_end(Marker);
+	return Length;
+}
+
+int puts(const char *s)
+{
+	return printk(KERN_INFO "%s\n", s);
+}
+
+void dprintf(int Level, const char *Fmt, ...)
+{
+	va_list Marker;
+
+	(void)Level;
+	va_start(Marker, Fmt);
+	lk_vprintf(Fmt, Marker);
+	va_end(Marker);
+}
+
+void event_init(event_t *Event, INT32 Signaled, UINT32 Flags)
+{
+	(void)Flags;
+	Event->Signaled = Signaled;
+}
+
+void event_wait(event_t *Event)
+{
+	unsigned int spins = 0;
+
+	while (Event->Signaled == 0) {
+		cpu_relax();
+		if ((++spins & 0x3ff) == 0)
+			cond_resched();
+	}
+	Event->Signaled = 0;
+}
+
+void event_signal(event_t *Event, INT32 Reschedule)
+{
+	(void)Reschedule;
+	Event->Signaled = 1;
+}
+
+void mt_irq_set_sens(UINT32 Irq, UINT32 Sens)
+{
+	(void)Irq;
+	(void)Sens;
+}
+
+void mt_irq_set_polarity(UINT32 Irq, UINT32 Polarity)
+{
+	(void)Irq;
+	(void)Polarity;
+}
+
+void mt_irq_unmask(UINT32 Irq)
+{
+	(void)Irq;
+}
+
+void mt_irq_ack(UINT32 Irq)
+{
+	(void)Irq;
+}
+
+int mt_part_register_device(part_dev_t *Dev)
+{
+	(void)Dev;
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* PMT parsing (same layout as Me173xMsdcDxe)                          */
+/* ------------------------------------------------------------------ */
+
+#define PMT_LBA_START   0x800U          /* 1 MiB */
+#define PMT_ENTRY_SIZE  88U
+
+struct pmt_entry {
+	char name[32];
+	u8 reserved[32];
+	u64 size;
+	u64 offset;
+	u64 flags;
+} __packed;
+
+static int me173x_msdc_read_pmt(struct mmc_host *host, u32 *data_start,
+				u32 *data_sectors)
+{
+	u8 *buf;
+	u64 user_base;
+	u64 actual;
+	int i;
+	bool found_magic = false;
+
+	buf = kmalloc(0x10000, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	if (host->blk_read(host, buf, PMT_LBA_START, 0x80) != MMC_ERR_NONE) {
+		pr_err("me173x-msdc: PMT read failed\n");
+		kfree(buf);
+		return -EIO;
+	}
+
+	/* PTv1 magic at the start of the PMT partition. */
+	if (*(u32 *)buf == 0x50547631U)
+		found_magic = true;
+	if (!found_magic) {
+		/* Fall back to scanning for entry block alignment. */
+		pr_err("me173x-msdc: PMT magic not found (%02x %02x %02x %02x)\n",
+		       buf[0], buf[1], buf[2], buf[3]);
+		kfree(buf);
+		return -EINVAL;
+	}
+
+	user_base = 0;
+	for (i = 0; i < (0x10000 - 4) / (int)PMT_ENTRY_SIZE; i++) {
+		struct pmt_entry *e = (struct pmt_entry *)(buf + 4 + i * PMT_ENTRY_SIZE);
+
+		if (e->name[0] == '\0')
+			break;
+		if (!strncmp(e->name, "MBR", 3)) {
+			user_base = e->offset;
+			break;
+		}
+	}
+
+	for (i = 0; i < (0x10000 - 4) / (int)PMT_ENTRY_SIZE; i++) {
+		struct pmt_entry *e = (struct pmt_entry *)(buf + 4 + i * PMT_ENTRY_SIZE);
+
+		if (e->name[0] == '\0')
+			break;
+		if (e->size == 0)
+			continue;
+		actual = (e->offset >= user_base) ? (e->offset - user_base)
+						   : e->offset;
+		pr_info("me173x-msdc: PMT %s start=%llu MiB size=%llu MiB\n",
+			e->name,
+			(unsigned long long)(actual >> 20),
+			(unsigned long long)(e->size >> 20));
+		if (!strncmp(e->name, "USRDATA", 7)) {
+			*data_start = (u32)(actual / 512);
+			*data_sectors = (u32)(e->size / 512);
+		}
+	}
+	kfree(buf);
+
+	if (*data_start == 0) {
+		pr_err("me173x-msdc: USRDATA entry not found\n");
+		return -ENOENT;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Block device glue                                                   */
+/* ------------------------------------------------------------------ */
+
+#define ME173X_MSDC_BOUNCE_SIZE	(64 * 1024)
+
+extern void show_stack(struct task_struct *task, unsigned long *sp,
+		       const char *loglvl);
+
+struct me173x_msdc_dev {
+	struct platform_device *pdev;
+	struct task_struct *init_task;
+	struct task_struct *watchdog_task;
+	bool disk_registered;
+	struct mmc_host *host;
+	struct gendisk *disk;
+	struct blk_mq_tag_set tag_set;
+	u32 data_start;		/* first sector of PMT USRDATA on the card */
+	u8 *bounce;
+	dma_addr_t bounce_phys;
+};
+
+static blk_status_t me173x_msdc_queue_rq(struct blk_mq_hw_ctx *hctx,
+					 const struct blk_mq_queue_data *bd)
+{
+	struct me173x_msdc_dev *dev = hctx->queue->queuedata;
+	struct request *rq = bd->rq;
+	struct bio *bio;
+	blk_status_t status = BLK_STS_OK;
+
+	blk_mq_start_request(rq);
+
+	for (bio = rq->bio; bio; bio = bio->bi_next) {
+		struct bio_vec bv;
+		struct bvec_iter iter;
+		sector_t sector = bio->bi_iter.bi_sector;
+
+		bio_for_each_segment(bv, bio, iter) {
+			u8 *kaddr = kmap_local_page(bv.bv_page) + bv.bv_offset;
+			u8 *kaddr_base = kaddr;
+			unsigned int len = bv.bv_len;
+
+			while (len > 0) {
+				unsigned int chunk = min_t(unsigned int, len,
+							   ME173X_MSDC_BOUNCE_SIZE);
+				u32 nblks = chunk / 512;
+				int err;
+
+				if (!nblks)
+					break;
+				if (rq_data_dir(rq) == WRITE) {
+					memcpy(dev->bounce, kaddr, nblks * 512);
+					err = dev->host->blk_write(dev->host,
+								   dev->data_start + (u32)sector,
+								   dev->bounce, nblks);
+				} else {
+					err = dev->host->blk_read(dev->host,
+								  dev->bounce,
+								  dev->data_start + (u32)sector,
+								  nblks);
+					if (err == MMC_ERR_NONE)
+						memcpy(kaddr, dev->bounce, nblks * 512);
+				}
+				if (err != MMC_ERR_NONE) {
+					status = BLK_STS_IOERR;
+					break;
+				}
+				if (sector == 0 && rq_data_dir(rq) == READ) {
+					pr_err("me173x-msdc: sector0 magic=%02x%02x part1type=0x%02x part2type=0x%02x\n",
+					       dev->bounce[510], dev->bounce[511],
+					       dev->bounce[446 + 4],
+					       dev->bounce[446 + 16 + 4]);
+				}
+				kaddr += nblks * 512;
+				sector += nblks;
+				len -= nblks * 512;
+			}
+			kunmap_local(kaddr_base);
+			if (status != BLK_STS_OK)
+				break;
+		}
+		if (status != BLK_STS_OK)
+			break;
+	}
+
+	blk_mq_end_request(rq, status);
+	return status;
+}
+
+static const struct block_device_operations me173x_msdc_fops = {
+	.owner = THIS_MODULE,
+};
+
+static const struct blk_mq_ops me173x_msdc_mq_ops = {
+	.queue_rq = me173x_msdc_queue_rq,
+};
+
+/*
+ * LK host/card initialisation runs in its own thread: a fault there
+ * (absolute-address port quirks) must not kill PID 1 during initcalls.
+ * The thread failing merely leaves the disk unregistered (rootwait
+ * keeps waiting, the USB logger keeps streaming the oops).
+ */
+static bool me173x_msdc_dump_dir(struct dir_context *ctx, const char *name,
+				 int namlen, loff_t pos, u64 ino,
+				 unsigned int d_type)
+{
+	(void)pos;
+	(void)ino;
+	(void)d_type;
+	pr_err("me173x-msdc: /dev/%.*s\n", namlen, name);
+	return false;
+}
+
+static int me173x_msdc_dump_one_dev(struct device *d, void *data)
+{
+	unsigned int *count = data;
+
+	pr_err("me173x-msdc:   %s devt=%d:%d\n",
+	       dev_name(d), MAJOR(d->devt), MINOR(d->devt));
+	(*count)++;
+	return 0;
+}
+
+static int me173x_msdc_init_work(void *data)
+{
+	struct me173x_msdc_dev *dev = data;
+	struct platform_device *pdev = dev->pdev;
+	struct mmc_host *host;
+	struct mmc_card *card;
+	struct queue_limits lim = { };
+	u32 data_start = 0;
+	u32 data_sectors = 0;
+	int err;
+
+	host = mmc_get_host(0);
+	card = lk_mmc_get_card(0);
+	if (!host || !card) {
+		dev_err(&pdev->dev, "LK host/card not available\n");
+		return -ENODEV;
+	}
+	dev->host = host;
+
+	err = mmc_init_host(host, 0);
+	if (err) {
+		dev_err(&pdev->dev, "mmc_init_host failed %d\n", err);
+		return -EIO;
+	}
+
+	err = mmc_init_card(host, card);
+	if (err) {
+		dev_err(&pdev->dev, "mmc_init_card failed %d\n", err);
+		return -EIO;
+	}
+	dev_info(&pdev->dev, "eMMC card initialised\n");
+
+	err = me173x_msdc_read_pmt(host, &data_start, &data_sectors);
+	if (err)
+		return err;
+	dev->data_start = data_start;
+	dev_info(&pdev->dev, "USRDATA at sector %u, %u sectors\n",
+		 data_start, data_sectors);
+
+	/* Coherent bounce buffer: DMA writes/reads it without any
+	 * cache-maintenance races (the Android driver does the same
+	 * for its descriptor pools and data buffers).
+	 */
+	dev->bounce = dmam_alloc_coherent(&pdev->dev,
+					      ME173X_MSDC_BOUNCE_SIZE,
+					      &dev->bounce_phys, GFP_KERNEL);
+	if (!dev->bounce)
+		return -ENOMEM;
+	dev_err(&pdev->dev, "bounce va=%p phys=%pa virt_to_phys=%pa\n",
+		dev->bounce, &dev->bounce_phys,
+		&(dma_addr_t){ virt_to_phys(dev->bounce) });
+
+	memset(&dev->tag_set, 0, sizeof(dev->tag_set));
+	dev->tag_set.ops = &me173x_msdc_mq_ops;
+	dev->tag_set.nr_hw_queues = 1;
+	dev->tag_set.queue_depth = 32;
+	dev->tag_set.numa_node = NUMA_NO_NODE;
+	dev->tag_set.cmd_size = 0;
+	dev->tag_set.flags = 0;
+	dev->tag_set.driver_data = dev;
+
+	err = blk_mq_alloc_tag_set(&dev->tag_set);
+	if (err)
+		return err;
+
+	lim.max_hw_sectors = 1024;
+	lim.logical_block_size = 512;
+	lim.physical_block_size = 512;
+	lim.max_segments = 256;
+	lim.max_integrity_segments = 0;
+
+	dev->disk = blk_mq_alloc_disk(&dev->tag_set, &lim, dev);
+	if (IS_ERR(dev->disk)) {
+		blk_mq_free_tag_set(&dev->tag_set);
+		return PTR_ERR(dev->disk);
+	}
+
+	dev->disk->major = 0;
+	dev->disk->first_minor = 0;
+	/* minors must stay 0 for dynamic major allocation (genhd WARNs otherwise) */
+	dev->disk->fops = &me173x_msdc_fops;
+	dev->disk->private_data = dev;
+	snprintf(dev->disk->disk_name, sizeof(dev->disk->disk_name), "mmcblk0");
+	set_capacity(dev->disk, data_sectors);
+
+	platform_set_drvdata(pdev, dev);
+
+	err = add_disk(dev->disk);
+	if (err) {
+		put_disk(dev->disk);
+		blk_mq_free_tag_set(&dev->tag_set);
+		return err;
+	}
+
+	dev->disk_registered = true;
+	dev_info(&pdev->dev, "block device mmcblk0 registered\n");
+
+	/* Debug dump: contents of /dev (after devtmpfs is mounted by
+	 * prepare_namespace) so the boot log shows which device nodes
+	 * exist, in particular whether mmcblk0p1/p2 were created.
+	 */
+	{
+		struct file *f;
+		struct dir_context ctx = { };
+
+		msleep(2000);
+		f = filp_open("/dev", O_RDONLY | O_DIRECTORY, 0);
+		if (IS_ERR(f)) {
+			pr_err("me173x-msdc: open /dev failed %ld\n",
+			       PTR_ERR(f));
+		} else {
+			ctx.actor = me173x_msdc_dump_dir;
+			iterate_dir(f, &ctx);
+			filp_close(f, NULL);
+		}
+	}
+
+	/* Debug: dump all block devices so the boot log shows whether
+	 * mmcblk0p1/p2 were created by the partition scan.
+	 */
+	{
+		unsigned int count = 0;
+
+		pr_err("me173x-msdc: block devices after add_disk:\n");
+		class_for_each_device(&block_class, NULL, &count,
+				      me173x_msdc_dump_one_dev);
+		pr_err("me173x-msdc: %u block devices total\n", count);
+	}
+	return 0;
+}
+
+static int me173x_msdc_watchdog(void *data)
+{
+	struct me173x_msdc_dev *dev = data;
+
+	msleep(20000);
+	if (!dev->disk_registered && dev->init_task) {
+		pr_err("me173x-msdc: init thread still not registered after 20s, stack:\n");
+		show_stack(dev->init_task, NULL, KERN_ERR);
+		pr_err("me173x-msdc: end of init thread stack\n");
+	}
+	return 0;
+}
+
+unsigned long me173x_dma_phys(void *va)
+{
+	/* dma_alloc_coherent may return a vmalloc-backed VA for which
+	 * virt_to_phys() is wrong; the bounce buffer's physical address
+	 * was returned by the allocator, use it directly.
+	 */
+	if (me173x_dev_single && va == me173x_dev_single->bounce)
+		return me173x_dev_single->bounce_phys;
+	return virt_to_phys(va);
+}
+
+extern void lk_msdc_irq_handler(unsigned int irq);
+
+static irqreturn_t me173x_msdc_irq(int irq, void *data)
+{
+	lk_msdc_irq_handler(irq);
+	return IRQ_HANDLED;
+}
+
+static int me173x_msdc_probe(struct platform_device *pdev)
+{
+	struct me173x_msdc_dev *dev;
+	struct task_struct *thread;
+	void __iomem *peri;
+	int err;
+
+	dev = devm_kzalloc(&pdev->dev, sizeof(*dev), GFP_KERNEL);
+	if (!dev)
+		return -ENOMEM;
+	dev->pdev = pdev;
+	me173x_dev_single = dev;
+
+	/* MSDC0 clock gate lives in PERI_PDN0 (clear bit 13 to ungate). */
+	peri = ioremap(0x10003000, 0x1000);
+	if (peri) {
+		writel(BIT(13), peri + 0x10);
+		iounmap(peri);
+	}
+
+	/* LK code accesses the 0x10000000 I/O window by absolute address;
+	 * map it once and point IO_PHYS-based macros at the VA.
+	 */
+	me173x_io_base_va = (unsigned long)ioremap(0x10000000, 0x100000);
+	if (!me173x_io_base_va) {
+		dev_err(&pdev->dev, "ioremap of I/O window failed\n");
+		return -ENOMEM;
+	}
+
+	platform_set_drvdata(pdev, dev);
+
+	/*
+	 * Register the MSDC IRQ (SPI 39) so completions are handled the
+	 * Android way instead of leaving the line unhandled (spurious
+	 * storms) while polling.  INTEN is fully masked by LK init, so
+	 * nothing fires until DMA transfers unmask their completion bits.
+	 */
+	{
+		int irq = platform_get_irq(pdev, 0);
+
+		if (irq < 0) {
+			dev_err(&pdev->dev, "no MSDC IRQ in DT\n");
+			return irq;
+		}
+		err = devm_request_irq(&pdev->dev, irq, me173x_msdc_irq,
+				       IRQF_TRIGGER_LOW, "me173x-msdc", dev);
+		if (err) {
+			dev_err(&pdev->dev, "request_irq failed %d\n", err);
+			return err;
+		}
+	}
+
+	thread = kthread_run(me173x_msdc_init_work, dev, "me173x-msdc-init");
+	if (IS_ERR(thread)) {
+		dev_err(&pdev->dev, "init kthread failed\n");
+		return PTR_ERR(thread);
+	}
+	dev->init_task = thread;
+
+	/*
+	 * Watchdog: if registration has not completed in 20 s, dump the
+	 * init thread's stack into the kernel log (visible via the USB
+	 * logger without any userspace).
+	 */
+	{
+		struct task_struct *wd;
+
+		wd = kthread_run(me173x_msdc_watchdog, dev, "me173x-msdc-wd");
+		if (!IS_ERR(wd))
+			dev->watchdog_task = wd;
+	}
+	return 0;
+}
+
+static void me173x_msdc_remove(struct platform_device *pdev)
+{
+	struct me173x_msdc_dev *dev = platform_get_drvdata(pdev);
+
+	if (dev && dev->disk) {
+		del_gendisk(dev->disk);
+		put_disk(dev->disk);
+		blk_mq_free_tag_set(&dev->tag_set);
+	}
+}
+
+static const struct of_device_id me173x_msdc_of_match[] = {
+	{ .compatible = "asus,me173x-msdc" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, me173x_msdc_of_match);
+
+static struct platform_driver me173x_msdc_driver = {
+	.probe = me173x_msdc_probe,
+	.remove = me173x_msdc_remove,
+	.driver = {
+		.name = "me173x-msdc",
+		.of_match_table = me173x_msdc_of_match,
+	},
+};
+
+static int __init me173x_msdc_driver_init(void)
+{
+	return platform_driver_register(&me173x_msdc_driver);
+}
+module_init(me173x_msdc_driver_init);
+
+static void __exit me173x_msdc_driver_exit(void)
+{
+	platform_driver_unregister(&me173x_msdc_driver);
+}
+module_exit(me173x_msdc_driver_exit);
+
+MODULE_DESCRIPTION("ME173X MSDC0 eMMC host driver (LK port)");
+MODULE_AUTHOR("ME173X mainline");
+MODULE_LICENSE("GPL");

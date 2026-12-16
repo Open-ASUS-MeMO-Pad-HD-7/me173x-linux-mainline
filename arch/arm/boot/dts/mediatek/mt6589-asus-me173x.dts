@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-2.0+
+/*
+ * ASUS MeMO Pad HD 7 (ME173X) - MediaTek MT6589/MT8125
+ */
+
+/dts-v1/;
+#include "mt6589.dtsi"
+
+/ {
+	model = "ASUS MeMO Pad HD 7 (ME173X)";
+	compatible = "asus,me173x", "mediatek,mt6589";
+
+	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		bootargs = "console=tty0 fbcon=rotate:3 root=/dev/mmcblk0p2 rootfstype=ext4 rootwait";
+
+		fb0: framebuffer@bf600000 {
+			compatible = "simple-framebuffer";
+			reg = <0xbf600000 0xa00000>;
+			width = <800>;
+			height = <1280>;
+			stride = <1600>;
+			format = "r5g6b5";
+			status = "okay";
+		};
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x40000000>;
+	};
+
+	mmc0: mmc@11230000 {
+		compatible = "asus,me173x-msdc";
+		reg = <0 0x11230000 0 0x1000>;
+		interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_LOW>;
+		status = "okay";
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		framebuffer@bf600000 {
+			reg = <0xbf600000 0xa00000>;
+			no-map;
+		};
+	};
+};

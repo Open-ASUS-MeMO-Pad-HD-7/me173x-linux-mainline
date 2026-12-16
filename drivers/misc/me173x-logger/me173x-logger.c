@@ -69,7 +69,9 @@ void mt_usb_phy_poweron (void)
 	pr_err("me173x-logger: phy 1c done\n");
 	__raw_writeb (__raw_readb (PHY_REG (0x6a)) & ~0x04, PHY_REG (0x6a));
 	pr_err("me173x-logger: phy 6a done\n");
-	mdelay (1);
+	pr_err("me173x-logger: phy delay start\n");
+	udelay (100);
+	pr_err("me173x-logger: phy delay done\n");
 }
 
 void mt_usb_phy_savecurrent (void)

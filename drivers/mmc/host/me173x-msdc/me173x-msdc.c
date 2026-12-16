@@ -532,14 +532,17 @@ static int me173x_combo_pins_setup(struct device *dev)
 	}
 
 	/*
-	 * MSDC1 pads per the asus89 DCT (cust_gpio_boot.h): CLK is
-	 * GPIO129 at mode 4, CMD/DAT pins are GPIO180/181/183/184/
-	 * 185/186 at mode 1.  DIN sampling showed exactly these pins
-	 * toggling during commands; the 160..171 block we muxed
-	 * before is a different peripheral.
+	 * MSDC1 CMD/DAT pads per the asus89 DCT (cust_gpio_boot.h):
+	 * GPIO180/181/183/184/185/186 at mode 1 (DIN sampling showed
+	 * 183/184 toggling during commands; the 160..171 block muxed
+	 * before is a different peripheral).
+	 *
+	 * NOTE: GPIO129 must NOT be touched - it is the LCD
+	 * backlight PWM_1 pin (cust_gpio_usage.h), left running by
+	 * the bootloader; muxing it kills the backlight.  Its
+	 * toggling during SDIO init in the wide DIN sampling was
+	 * the backlight PWM, not an MSDC clock.
 	 */
-	me173x_gpio_set_mode(129, 4);
-	me173x_gpio_pull_enable(129, 0); /* pull-down */
 	me173x_gpio_set_mode(180, 1);
 	me173x_gpio_pull_enable(180, 1); /* pull-up */
 	me173x_gpio_set_mode(181, 1);
@@ -565,7 +568,7 @@ static int me173x_combo_pins_setup(struct device *dev)
 
 	/* Readback diagnostics: modes of MSDC1 pads + PMU/RST state. */
 	{
-		static const int msdc1_pins[] = { 129, 180, 181, 183, 184, 185, 186 };
+		static const int msdc1_pins[] = { 180, 181, 183, 184, 185, 186 };
 		unsigned int dout176, dout225;
 		unsigned int i;
 
@@ -628,7 +631,7 @@ static void me173x_combo_power_on(void)
 	 * shows the MSDC clock mux the firmware left behind (the LK
 	 * msdc_config_clksrc hardware write is #if 0'd out). */
 	{
-		static const int msdc1_pins[] = { 129, 180, 181, 183, 184, 185, 186 };
+		static const int msdc1_pins[] = { 180, 181, 183, 184, 185, 186 };
 		unsigned int din = 0;
 		unsigned int i;
 
@@ -639,7 +642,7 @@ static void me173x_combo_power_on(void)
 				   (p / 16) * 16) >> (p % 16)) & 1)
 				din |= 1u << i;
 		}
-		pr_err("me173x-msdc-sdio: DIN[129,180,181,183,184,185,186] mask=0x%x PMU176 din=%u RST225 din=%u PERI_MSDC_SRCSEL=0x%x PERI_PDN0_STA=0x%x (MSDC1 gate open=%u)\n",
+		pr_err("me173x-msdc-sdio: DIN[180,181,183,184,185,186] mask=0x%x PMU176 din=%u RST225 din=%u PERI_MSDC_SRCSEL=0x%x PERI_PDN0_STA=0x%x (MSDC1 gate open=%u)\n",
 		       din,
 		       (readl(me173x_gpio0_base + 0xA00 +
 			      (176 / 16) * 16) >> (176 % 16)) & 1,

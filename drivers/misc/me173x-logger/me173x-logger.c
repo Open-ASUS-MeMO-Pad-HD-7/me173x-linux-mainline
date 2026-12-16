@@ -228,6 +228,35 @@ static const struct tty_operations me173x_tty_ops = {
 	.hangup = me173x_tty_hangup,
 };
 
+/* tty_port_operations: tty_port_open() dereferences port->ops
+ * (calling activate) — leaving it NULL crashes the opener (agetty).
+ */
+static int me173x_tty_port_activate(struct tty_port *port,
+				    struct tty_struct *tty)
+{
+	return 0;
+}
+
+static void me173x_tty_port_shutdown(struct tty_port *port)
+{
+}
+
+static bool me173x_tty_port_carrier_raised(struct tty_port *port)
+{
+	return true; /* USB CDC: carrier is the cable, always present */
+}
+
+static void me173x_tty_port_destruct(struct tty_port *port)
+{
+}
+
+static const struct tty_port_operations me173x_tty_port_ops = {
+	.activate = me173x_tty_port_activate,
+	.shutdown = me173x_tty_port_shutdown,
+	.carrier_raised = me173x_tty_port_carrier_raised,
+	.destruct = me173x_tty_port_destruct,
+};
+
 static void me173x_tty_feed_rx(void)
 {
 	char buf[128];
@@ -262,6 +291,7 @@ static int me173x_tty_register(void)
 	int ret;
 
 	tty_port_init(&me173x_tty_port);
+	me173x_tty_port.ops = &me173x_tty_port_ops;
 
 	drv = tty_alloc_driver(1, TTY_DRIVER_DYNAMIC_DEV);
 	if (IS_ERR(drv))

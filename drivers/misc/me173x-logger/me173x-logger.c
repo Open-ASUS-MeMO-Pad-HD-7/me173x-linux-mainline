@@ -183,12 +183,8 @@ static ssize_t me173x_tty_write(struct tty_struct *tty, const u8 *buf,
 				size_t count)
 {
 	int written = 0;
-	static bool logged;
 
-	if (!logged) {
-		logged = true;
-		pr_info("me173x-tty: first write %d bytes\n", count);
-	}
+	pr_info("me173x-tty: write %d bytes\n", count);
 
 	while (written < count) {
 		unsigned int n;
@@ -220,6 +216,9 @@ static unsigned int me173x_tty_chars_in_buffer(struct tty_struct *tty)
 static void me173x_tty_set_termios(struct tty_struct *tty,
 				   const struct ktermios *old)
 {
+	pr_info("me173x-tty: set_termios cflag=%x iflag=%x oflag=%x lflag=%x\n",
+		tty->termios.c_cflag, tty->termios.c_iflag,
+		tty->termios.c_oflag, tty->termios.c_lflag);
 }
 
 static int me173x_tty_tiocmget(struct tty_struct *tty)
@@ -227,12 +226,14 @@ static int me173x_tty_tiocmget(struct tty_struct *tty)
 	/* USB CDC: modem lines are virtual; report a connected cable
 	 * or agetty exits immediately waiting for carrier.
 	 */
+	pr_info("me173x-tty: tiocmget\n");
 	return TIOCM_DTR | TIOCM_RTS | TIOCM_DSR | TIOCM_CD;
 }
 
 static int me173x_tty_tiocmset(struct tty_struct *tty, unsigned int set,
 			       unsigned int clear)
 {
+	pr_info("me173x-tty: tiocmset set=%x clear=%x\n", set, clear);
 	return 0;
 }
 
@@ -327,6 +328,7 @@ static int me173x_tty_register(void)
 	drv->type = TTY_DRIVER_TYPE_SERIAL;
 	drv->subtype = SERIAL_TYPE_NORMAL;
 	drv->init_termios = tty_std_termios;
+	drv->init_termios.c_cflag |= CLOCAL; /* USB cable: ignore carrier */
 	tty_set_operations(drv, &me173x_tty_ops);
 
 	ret = tty_register_driver(drv);

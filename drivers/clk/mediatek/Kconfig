@@ -1152,4 +1152,12 @@ config COMMON_CLK_MT8516_AUDSYS
 
 
 
+
+config ME173X_CLK
+	bool "MT8125 CPU clock (ARMPLL) driver (ME173X)"
+	depends on ARCH_MEDIATEK
+	default y
+	help
+	  ARMPLL CPU clock provider for MT8125, used by cpufreq-dt.
+
 endmenu

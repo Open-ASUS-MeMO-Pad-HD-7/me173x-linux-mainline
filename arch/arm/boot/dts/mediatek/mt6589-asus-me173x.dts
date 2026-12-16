@@ -47,6 +47,11 @@
 		status = "okay";
 	};
 
+	virt-pci-host {
+		compatible = "me173x,virt-pci-host";
+		status = "okay";
+	};
+
 	reserved-memory {
 		#address-cells = <1>;
 		#size-cells = <1>;

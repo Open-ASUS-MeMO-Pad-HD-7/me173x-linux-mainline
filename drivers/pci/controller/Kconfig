@@ -393,6 +393,15 @@ config PCIE_XILINX_CPM
 	  Say 'Y' here if you want kernel support for the
 	  Xilinx Versal CPM host bridge.
 
+config ME173X_VIRT_PCI_HOST
+	bool "ME173X virtual PCI host bridge"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  Virtual PCI host bridge for the ASUS ME173X tablet: registers
+	  a fake root bus with the MT6628 combo functions as PCI devices
+	  00:01.0 (Wi-Fi), 00:02.0 (Bluetooth), 00:03.0 (GPS) and
+	  00:04.0 (FM radio) for the me173x-modem driver.
+
 source "drivers/pci/controller/cadence/Kconfig"
 source "drivers/pci/controller/dwc/Kconfig"
 source "drivers/pci/controller/mobiveil/Kconfig"

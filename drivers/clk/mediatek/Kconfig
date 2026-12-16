@@ -1149,4 +1149,13 @@ config COMMON_CLK_MT8516_AUDSYS
 	help
 	  This driver supports MediaTek MT8516 audsys clocks.
 
+
+config ME173X_CLK
+	bool "MT6589 CPU clock (ARMPLL) driver (ME173X)"
+	depends on ARCH_MEDIATEK
+	default y
+	help
+	  ARMPLL CPU clock provider for MT6589, used by cpufreq-dt.
+
+
 endmenu

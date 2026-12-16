@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * me173x-spm-regulator - MT6589 core voltage regulator via SPM DVS.
+ *
+ * The CPU core buck in the MT6320 PMIC is sequenced by the SPM DVS
+ * hardware: writing a level (0..3) to SPM_AP_DVFS_CON_SET requests
+ * the PMIC wrapper to switch the buck to the preset DVS voltage and
+ * raises an ACK bit when done.  Level mapping follows the stock
+ * DVFS table (PTP level 0): DVS0=1200mV, DVS1=1150mV, DVS2=1050mV,
+ * DVS3=950mV.
+ */
+#include <linux/platform_device.h>
+#include <linux/regulator/driver.h>
+#include <linux/io.h>
+#include <linux/delay.h>
+#include <linux/module.h>
+#include <linux/slab.h>
+#include <linux/err.h>
+
+#define ME173X_SPM_AP_DVFS_CON_SET	0x604
+
+struct me173x_spm_reg {
+	void __iomem *regs;
+};
+
+static const unsigned int me173x_vcore_voltages[] = {
+	950000, 1050000, 1150000, 1200000,
+};
+
+static int me173x_spm_dvfs_set(struct me173x_spm_reg *reg, unsigned int level)
+{
+	void __iomem *con = reg->regs + ME173X_SPM_AP_DVFS_CON_SET;
+	u32 v;
+	int retry;
+
+	v = readl(con);
+	writel((v & ~0x7) | level, con);
+	readl(con);
+	udelay(5);
+
+	for (retry = 0; retry < 2000; retry++) {
+		if (readl(con) & (1u << 31))
+			return 0;
+		udelay(5);
+	}
+	return -ETIMEDOUT;
+}
+
+static int me173x_spm_set_voltage_sel(struct regulator_dev *rdev,
+				      unsigned int selector)
+{
+	struct me173x_spm_reg *reg = rdev_get_drvdata(rdev);
+
+	return me173x_spm_dvfs_set(reg, 3 - selector);
+}
+
+static int me173x_spm_get_voltage_sel(struct regulator_dev *rdev)
+{
+	struct me173x_spm_reg *reg = rdev_get_drvdata(rdev);
+	u32 level = readl(reg->regs + ME173X_SPM_AP_DVFS_CON_SET) & 0x7;
+
+	if (level > 3)
+		return -EINVAL;
+	return 3 - level;
+}
+
+static const struct regulator_ops me173x_spm_reg_ops = {
+	.set_voltage_sel = me173x_spm_set_voltage_sel,
+	.get_voltage_sel = me173x_spm_get_voltage_sel,
+};
+
+static const struct regulator_desc me173x_spm_desc = {
+	.name = "vcore",
+	.volt_table = me173x_vcore_voltages,
+	.n_voltages = ARRAY_SIZE(me173x_vcore_voltages),
+	.ops = &me173x_spm_reg_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+};
+
+static int me173x_spm_reg_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct me173x_spm_reg *reg;
+	struct regulator_config config = { };
+	struct regulator_dev *rdev;
+
+	reg = devm_kzalloc(dev, sizeof(*reg), GFP_KERNEL);
+	if (!reg)
+		return -ENOMEM;
+
+	reg->regs = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(reg->regs))
+		return PTR_ERR(reg->regs);
+
+	config.dev = dev;
+	config.of_node = dev->of_node;
+	config.driver_data = reg;
+
+	rdev = devm_regulator_register(dev, &me173x_spm_desc, &config);
+	if (IS_ERR(rdev))
+		return PTR_ERR(rdev);
+
+	dev_info(dev, "MT6589 SPM core regulator registered\n");
+	return 0;
+}
+
+static const struct of_device_id me173x_spm_reg_of_match[] = {
+	{ .compatible = "me173x,spm-regulator" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, me173x_spm_reg_of_match);
+
+static struct platform_driver me173x_spm_reg_driver = {
+	.probe = me173x_spm_reg_probe,
+	.driver = {
+		.name = "me173x-spm-regulator",
+		.of_match_table = me173x_spm_reg_of_match,
+	},
+};
+builtin_platform_driver(me173x_spm_reg_driver);
+
+MODULE_DESCRIPTION("MT6589 SPM core voltage regulator (ME173X)");
+MODULE_AUTHOR("ME173X mainline");
+MODULE_LICENSE("GPL");

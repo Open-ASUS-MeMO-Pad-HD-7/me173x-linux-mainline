@@ -24,27 +24,86 @@
 			compatible = "arm,cortex-a7";
 			reg = <0x0>;
 			clock-frequency = <988000000>;
+			clocks = <&cpu_clk>;
+			cpu-supply = <&vcore_reg>;
+			operating-points-v2 = <&cpu_opp_table>;
 		};
 		cpu@1 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a7";
 			reg = <0x1>;
 			clock-frequency = <988000000>;
+			clocks = <&cpu_clk>;
+			cpu-supply = <&vcore_reg>;
+			operating-points-v2 = <&cpu_opp_table>;
 		};
 		cpu@2 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a7";
 			reg = <0x2>;
 			clock-frequency = <988000000>;
+			clocks = <&cpu_clk>;
+			cpu-supply = <&vcore_reg>;
+			operating-points-v2 = <&cpu_opp_table>;
 		};
 		cpu@3 {
 			device_type = "cpu";
 			compatible = "arm,cortex-a7";
 			reg = <0x3>;
 			clock-frequency = <988000000>;
+			clocks = <&cpu_clk>;
+			cpu-supply = <&vcore_reg>;
+			operating-points-v2 = <&cpu_opp_table>;
 		};
 
 	};
+
+
+	cpu_clk: clock-controller@10001000 {
+		compatible = "me173x,mt6589-clk";
+		reg = <0x10001000 0x1000>, <0x10209000 0x1000>;
+		#clock-cells = <0>;
+	};
+
+	vcore_reg: regulator-vcore {
+		compatible = "me173x,spm-regulator";
+		reg = <0x10006000 0x1000>;
+		regulator-name = "vcore";
+		regulator-min-microvolt = <950000>;
+		regulator-max-microvolt = <1200000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	cpu_opp_table: opp-table-cpu {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-497250000 {
+			opp-hz = /bits/ 64 <497250000>;
+			opp-microvolt = <950000>;
+			clock-latency-ns = <200000>;
+		};
+
+		opp-754000000 {
+			opp-hz = /bits/ 64 <754000000>;
+			opp-microvolt = <1050000>;
+			clock-latency-ns = <200000>;
+		};
+
+		opp-988000000 {
+			opp-hz = /bits/ 64 <988000000>;
+			opp-microvolt = <1150000>;
+			clock-latency-ns = <200000>;
+		};
+
+		opp-1209000000 {
+			opp-hz = /bits/ 64 <1209000000>;
+			opp-microvolt = <1200000>;
+			clock-latency-ns = <200000>;
+		};
+	};
+
 
 	timer {
 		compatible = "arm,armv7-timer";

@@ -1897,4 +1897,16 @@ config REGULATOR_QCOM_LABIBB
 	  boost regulator and IBB can be used as a negative boost regulator
 	  for LCD display panel.
 
+
+config ME173X_SPM_REGULATOR
+	bool "MT6589 SPM core voltage regulator (ME173X)"
+	depends on ARCH_MEDIATEK
+	default y
+	select REGMAP_MMIO
+	help
+	  Core voltage regulator for MT6589 via the SPM DVS hardware
+	  (PMIC wrapper sequences the MT6320 buck).  Supplies the
+	  cpu-supply rail for cpufreq-dt.
+
+
 endif

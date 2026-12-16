@@ -597,4 +597,14 @@ config ME173X_LOGGER
 	  stack from the ME173X UEFI firmware.  Built-in (=y) so the log
 	  is available from early boot; can be built as a module later.
 
+config ME173X_MODEM
+	tristate "MediaTek MT6628 combo chip driver (ME173X)"
+	depends on MMC
+	help
+	  Clean mainline driver for the MediaTek MT6628 connectivity
+	  combo chip (WiFi / Bluetooth / FM / GPS) on the ASUS ME173X
+	  tablet.  Registers cfg80211, HCI, V4L2 radio and GPS tty
+	  interfaces on top of a small WMT/STP transport.  Firmware is
+	  loaded from the linux-firmware-me173x package.
+
 endmenu

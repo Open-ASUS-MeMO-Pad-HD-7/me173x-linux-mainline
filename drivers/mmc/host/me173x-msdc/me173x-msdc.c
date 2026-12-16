@@ -508,6 +508,17 @@ static void me173x_gpio_pull_disable(int pin)
 	writel(1u << bit, base + 0x200 + pos * 16 + 8); /* PULLEN rst */
 }
 
+static void me173x_gpio_pull_enable(int pin, int up)
+{
+	void __iomem *base = me173x_gpio_base_for_pin(pin);
+	int pos = pin / 16;
+	int bit = pin % 16;
+
+	/* PULLSEL: set = pull-up, rst = pull-down (vendor semantics). */
+	writel(1u << bit, base + 0x400 + pos * 16 + (up ? 4 : 8));
+	writel(1u << bit, base + 0x200 + pos * 16 + 4); /* PULLEN set */
+}
+
 static int me173x_combo_pins_setup(struct device *dev)
 {
 	int pin;
@@ -520,9 +531,27 @@ static int me173x_combo_pins_setup(struct device *dev)
 		return -ENOMEM;
 	}
 
-	/* MSDC1/MSDC2 pin blocks to alternate function 1 (GPIO160..171). */
-	for (pin = 160; pin <= 171; pin++)
-		me173x_gpio_set_mode(pin, 1);
+	/*
+	 * MSDC1 pads per the asus89 DCT (cust_gpio_boot.h): CLK is
+	 * GPIO129 at mode 4, CMD/DAT pins are GPIO180/181/183/184/
+	 * 185/186 at mode 1.  DIN sampling showed exactly these pins
+	 * toggling during commands; the 160..171 block we muxed
+	 * before is a different peripheral.
+	 */
+	me173x_gpio_set_mode(129, 4);
+	me173x_gpio_pull_enable(129, 0); /* pull-down */
+	me173x_gpio_set_mode(180, 1);
+	me173x_gpio_pull_enable(180, 1); /* pull-up */
+	me173x_gpio_set_mode(181, 1);
+	me173x_gpio_pull_enable(181, 1);
+	me173x_gpio_set_mode(183, 1);
+	me173x_gpio_pull_enable(183, 1);
+	me173x_gpio_set_mode(184, 1);
+	me173x_gpio_pull_disable(184);
+	me173x_gpio_set_mode(185, 1);
+	me173x_gpio_pull_enable(185, 1);
+	me173x_gpio_set_mode(186, 1);
+	me173x_gpio_pull_enable(186, 1);
 
 	/* Combo PMU_EN (GPIO176) and RST (GPIO225): GPIO out, driven low. */
 	me173x_gpio_set_mode(176, 0);
@@ -534,25 +563,26 @@ static int me173x_combo_pins_setup(struct device *dev)
 	me173x_gpio_set_dir_out(225);
 	me173x_gpio_set_out(225, 0);
 
-	/* Readback diagnostics: mode of MSDC1-block pins + PMU/RST state. */
+	/* Readback diagnostics: modes of MSDC1 pads + PMU/RST state. */
 	{
-		unsigned int modes = 0;
+		static const int msdc1_pins[] = { 129, 180, 181, 183, 184, 185, 186 };
 		unsigned int dout176, dout225;
+		unsigned int i;
 
-		for (pin = 160; pin <= 171; pin++) {
+		for (i = 0; i < ARRAY_SIZE(msdc1_pins); i++) {
+			int p = msdc1_pins[i];
 			void __iomem *reg = me173x_gpio0_base +
-				0xC00 + (pin / 5) * 16;
-			unsigned int m = (readl(reg) >> ((pin % 5) * 3)) & 7;
+				0xC00 + (p / 5) * 16;
+			unsigned int m = (readl(reg) >> ((p % 5) * 3)) & 7;
 
-			if (m == 1)
-				modes |= 1u << (pin - 160);
+			pr_err("me173x-msdc-sdio: pin %d mode=%u\n", p, m);
 		}
 		dout176 = (readl(me173x_gpio0_base + 0x800 +
 				 (176 / 16) * 16) >> (176 % 16)) & 1;
 		dout225 = (readl(me173x_gpio0_base + 0x800 +
 				 (225 / 16) * 16) >> (225 % 16)) & 1;
-		pr_err("me173x-msdc-sdio: pin modes 160-171 mask=0x%x PMU176 dout=%u RST225 dout=%u\n",
-		       modes, dout176, dout225);
+		pr_err("me173x-msdc-sdio: PMU176 dout=%u RST225 dout=%u\n",
+		       dout176, dout225);
 	}
 	return 0;
 }
@@ -598,14 +628,18 @@ static void me173x_combo_power_on(void)
 	 * shows the MSDC clock mux the firmware left behind (the LK
 	 * msdc_config_clksrc hardware write is #if 0'd out). */
 	{
+		static const int msdc1_pins[] = { 129, 180, 181, 183, 184, 185, 186 };
 		unsigned int din = 0;
-		int p;
+		unsigned int i;
 
-		for (p = 160; p <= 171; p++)
+		for (i = 0; i < ARRAY_SIZE(msdc1_pins); i++) {
+			int p = msdc1_pins[i];
+
 			if ((readl(me173x_gpio0_base + 0xA00 +
 				   (p / 16) * 16) >> (p % 16)) & 1)
-				din |= 1u << (p - 160);
-		pr_err("me173x-msdc-sdio: DIN160-171 mask=0x%x PMU176 din=%u RST225 din=%u PERI_MSDC_SRCSEL=0x%x PERI_PDN0_STA=0x%x (MSDC1 gate open=%u)\n",
+				din |= 1u << i;
+		}
+		pr_err("me173x-msdc-sdio: DIN[129,180,181,183,184,185,186] mask=0x%x PMU176 din=%u RST225 din=%u PERI_MSDC_SRCSEL=0x%x PERI_PDN0_STA=0x%x (MSDC1 gate open=%u)\n",
 		       din,
 		       (readl(me173x_gpio0_base + 0xA00 +
 			      (176 / 16) * 16) >> (176 % 16)) & 1,

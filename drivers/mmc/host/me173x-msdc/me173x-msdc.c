@@ -621,12 +621,12 @@ static void me173x_combo_power_on(void)
 		 * copy the working MSDC0 selection to MSDC1 if needed.
 		 */
 		{
-			u32 cfg2 = readl(me173x_peri_base + 0x7148);
-			u32 cfg8 = readl(me173x_peri_base + 0x7164);
+			u32 cfg2 = readl(me173x_peri_base + 0x148);
+			u32 cfg8 = readl(me173x_peri_base + 0x164);
 			u32 sel1 = cfg2 & 0x7;
 			u32 sel0 = (cfg8 >> 8) & 0x7;
 			u32 pdn1 = (cfg2 >> 7) & 1;
-			void __iomem *apmixed = ioremap(0x10009000, 0x1000);
+			void __iomem *apmixed = ioremap(0x10209000, 0x1000);
 
 			pr_err("me173x-msdc-sdio: CLK_CFG_2=0x%x MSDC1 sel=%u pdn=%u | CLK_CFG_8=0x%x MSDC0 sel=%u pdn=%u | MSDCPLL_CON0=0x%x PWR=0x%x\n",
 			       cfg2, sel1, pdn1, cfg8, sel0,
@@ -637,9 +637,9 @@ static void me173x_combo_power_on(void)
 				iounmap(apmixed);
 			if (sel1 != sel0 || pdn1) {
 				cfg2 = (cfg2 & ~0x7u & ~(1u << 7)) | sel0;
-				writel(cfg2, me173x_peri_base + 0x7148);
+				writel(cfg2, me173x_peri_base + 0x148);
 				pr_err("me173x-msdc-sdio: MSDC1 mux fixed -> CLK_CFG_2=0x%x (sel=%u pdn=0)\n",
-				       readl(me173x_peri_base + 0x7148), sel0);
+				       readl(me173x_peri_base + 0x148), sel0);
 			}
 		}
 	}

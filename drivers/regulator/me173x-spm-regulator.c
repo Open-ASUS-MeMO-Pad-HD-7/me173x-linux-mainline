@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * me173x-spm-regulator - MT6589 core voltage regulator via SPM DVS.
+ * me173x-spm-regulator - MT8125 core voltage regulator via SPM DVS.
  *
  * The CPU core buck in the MT6320 PMIC is sequenced by the SPM DVS
  * hardware: writing a level (0..3) to SPM_AP_DVFS_CON_SET requests
@@ -110,7 +110,7 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 	if (IS_ERR(rdev))
 		return PTR_ERR(rdev);
 
-	dev_info(dev, "MT6589 SPM core regulator registered\n");
+	dev_info(dev, "MT8125 SPM core regulator registered\n");
 	return 0;
 }
 
@@ -129,6 +129,6 @@ static struct platform_driver me173x_spm_reg_driver = {
 };
 builtin_platform_driver(me173x_spm_reg_driver);
 
-MODULE_DESCRIPTION("MT6589 SPM core voltage regulator (ME173X)");
+MODULE_DESCRIPTION("MT8125 SPM core voltage regulator (ME173X)");
 MODULE_AUTHOR("ME173X mainline");
 MODULE_LICENSE("GPL");

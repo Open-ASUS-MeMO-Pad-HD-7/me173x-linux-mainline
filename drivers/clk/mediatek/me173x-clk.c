@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * me173x-clk - CPU clock (ARMPLL) driver for MT6589 (ME173X).
+ * me173x-clk - CPU clock (ARMPLL) driver for MT8125 (ME173X).
  *
  * Registers the "cpu" clock consumed by cpufreq-dt.  Rate changes
  * follow the vendor DVFS sequence: raise CKDIV1, switch the CPU mux
@@ -138,13 +138,13 @@ static int me173x_clk_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	dev_info(dev, "MT6589 CPU clock registered (current %lu Hz)\n",
+	dev_info(dev, "MT8125 CPU clock registered (current %lu Hz)\n",
 		 me173x_cpu_recalc_rate(&clk->hw, 0));
 	return 0;
 }
 
 static const struct of_device_id me173x_clk_of_match[] = {
-	{ .compatible = "me173x,mt6589-clk" },
+	{ .compatible = "me173x,mt8125-clk" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, me173x_clk_of_match);
@@ -158,6 +158,6 @@ static struct platform_driver me173x_clk_driver = {
 };
 builtin_platform_driver(me173x_clk_driver);
 
-MODULE_DESCRIPTION("MT6589 CPU clock (ARMPLL) driver for ME173X");
+MODULE_DESCRIPTION("MT8125 CPU clock (ARMPLL) driver for ME173X");
 MODULE_AUTHOR("ME173X mainline");
 MODULE_LICENSE("GPL");

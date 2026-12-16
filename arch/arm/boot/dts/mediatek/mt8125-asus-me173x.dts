@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * ASUS MeMO Pad HD 7 (ME173X) - MediaTek MT6589/MT8125
+ * ASUS MeMO Pad HD 7 (ME173X) - MediaTek MT8125
  */
 
 /dts-v1/;
-#include "mt6589.dtsi"
+#include "me173x-mt8125.dtsi"
 
 / {
 	model = "ASUS MeMO Pad HD 7 (ME173X)";
-	compatible = "asus,me173x", "mediatek,mt6589";
+	compatible = "asus,me173x", "mediatek,mt8125";
 
 	chosen {
 		#address-cells = <1>;

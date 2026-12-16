@@ -120,8 +120,7 @@ static int me173x_virt_pci_host_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, bus);
-	dev_info(&pdev->dev,
-		 "virtual PCI bus 00 created (host + WiFi/BT/GPS/FM)\n");
+	dev_info(&pdev->dev, "pci host init success\n");
 	return 0;
 }
 

@@ -103,18 +103,18 @@ static event_t msdc_int_event;
 static volatile u32 g_int_status[MSDC_MAX_NUM]; /* per-host IRQ latch (set by IRQ handler, read by waiter) */
 extern int me173x_msdc1_irq; /* glue: virq of MSDC1 (SDIO), -1 if unused */
 
-/* Temporary SDIO pad diagnostics: count DIN transitions on GPIO
- * pins 128..191 sampled inside the command send/wait paths for
+/* Temporary SDIO pad diagnostics: count DIN transitions on all
+ * GPIO pins 0..239 sampled inside the command send/wait paths for
  * host 1.  The CLK and CMD pads identify themselves by toggling
- * during commands, wherever they actually are.  Counters are read
- * (and the code removed) from the glue driver.
+ * during commands, wherever they actually are.  (GPIO129 toggling
+ * is the LCD backlight PWM - ignore it.)  Counters are read (and
+ * the code removed) from the glue driver.
  */
-#define ME173X_DIN_PIN_BASE 128
-#define ME173X_DIN_PIN_COUNT 64
+#define ME173X_DIN_PIN_COUNT 240
 unsigned int me173x_din_trans[ME173X_DIN_PIN_COUNT];
 unsigned long me173x_din_high[ME173X_DIN_PIN_COUNT];
 unsigned long me173x_din_samples;
-static u32 me173x_din_prev[4];
+static u32 me173x_din_prev[15];
 static int me173x_din_first = 1;
 static void __iomem *me173x_din_base;
 
@@ -124,16 +124,15 @@ static void me173x_sample_din(void)
 
     if (!me173x_din_base)
         me173x_din_base = (void __iomem *)me173x_msdc_ioremap(0x10005000);
-    for (wi = 0; wi < 4; wi++) {
-        u32 w = MSDC_READ32((u32)(me173x_din_base + 0xA00 +
-            (ME173X_DIN_PIN_BASE / 16 + wi) * 16));
+    for (wi = 0; wi < 15; wi++) {
+        u32 w = MSDC_READ32((u32)(me173x_din_base + 0xA00 + wi * 16));
 
-        if (me173x_din_first && wi == 0) {
+        if (me173x_din_first) {
             int j;
 
-            for (j = 0; j < 4; j++)
+            for (j = 0; j < 15; j++)
                 me173x_din_prev[j] = MSDC_READ32((u32)(me173x_din_base +
-                    0xA00 + (ME173X_DIN_PIN_BASE / 16 + j) * 16));
+                    0xA00 + j * 16));
             me173x_din_first = 0;
         }
         for (b = 0; b < 16; b++) {
@@ -1165,7 +1164,7 @@ int msdc_send_cmd(struct mmc_host *host, struct mmc_command *cmd)
     if (host->id == 1) {
         int k;
 
-        for (k = 0; k < 2000; k++)
+        for (k = 0; k < 300; k++)
             me173x_sample_din();
     }
 

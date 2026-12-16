@@ -682,8 +682,8 @@ static void me173x_combo_power_on(void)
 	}
 }
 
-extern unsigned int me173x_din_trans[64];
-extern unsigned long me173x_din_high[64];
+extern unsigned int me173x_din_trans[240];
+extern unsigned long me173x_din_high[240];
 extern unsigned long me173x_din_samples;
 
 static int me173x_msdc_init_work_sdio(void *data)
@@ -721,11 +721,11 @@ static int me173x_msdc_init_work_sdio(void *data)
 
 		pr_err("me173x-msdc-sdio: DIN wide sampling: samples=%lu\n",
 		       me173x_din_samples);
-		for (b = 0; b < 64; b++)
+		for (b = 0; b < 240; b++)
 			if (me173x_din_trans[b] ||
 			    (me173x_din_high[b] && me173x_din_high[b] < me173x_din_samples))
 				pr_err("me173x-msdc-sdio: pin %d transitions=%u high=%lu\n",
-				       128 + b, me173x_din_trans[b],
+				       b, me173x_din_trans[b],
 				       me173x_din_high[b]);
 	}
 	if (err) {

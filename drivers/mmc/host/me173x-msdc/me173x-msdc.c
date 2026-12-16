@@ -447,6 +447,7 @@ static int me173x_msdc_dump_one_dev(struct device *d, void *data)
 /* ---- MT6589 GPIO register pokes for the combo chip (Phase 1 SDIO) ---- */
 static void __iomem *me173x_gpio0_base;
 static void __iomem *me173x_gpio1_base;
+static void __iomem *me173x_peri_base;
 
 static void __iomem *me173x_gpio_base_for_pin(int pin)
 {
@@ -512,7 +513,8 @@ static int me173x_combo_pins_setup(struct device *dev)
 
 	me173x_gpio0_base = devm_ioremap(dev, 0x10005000, 0x1000);
 	me173x_gpio1_base = devm_ioremap(dev, 0x1020c000, 0x1000);
-	if (!me173x_gpio0_base || !me173x_gpio1_base) {
+	me173x_peri_base = devm_ioremap(dev, 0x10000000, 0x1000);
+	if (!me173x_gpio0_base || !me173x_gpio1_base || !me173x_peri_base) {
 		dev_err(dev, "combo gpio ioremap failed\n");
 		return -ENOMEM;
 	}
@@ -574,6 +576,28 @@ static void me173x_combo_power_on(void)
 		      (176 / 16) * 16) >> (176 % 16)) & 1,
 	       (readl(me173x_gpio0_base + 0x800 +
 		      (225 / 16) * 16) >> (225 % 16)) & 1);
+	/* Pad-level diagnostics (DIN array at +0xA00, /16 indexing):
+	 * PMU/RST DIN shows whether the outputs reach the pads, the
+	 * 160..171 DIN mask shows idle levels of the MSDC1 CMD/DAT
+	 * lines (pulled up = chip side alive), and PERI_MSDC_SRCSEL
+	 * shows the MSDC clock mux the firmware left behind (the LK
+	 * msdc_config_clksrc hardware write is #if 0'd out). */
+	{
+		unsigned int din = 0;
+		int p;
+
+		for (p = 160; p <= 171; p++)
+			if ((readl(me173x_gpio0_base + 0xA00 +
+				   (p / 16) * 16) >> (p % 16)) & 1)
+				din |= 1u << (p - 160);
+		pr_err("me173x-msdc-sdio: DIN160-171 mask=0x%x PMU176 din=%u RST225 din=%u PERI_MSDC_SRCSEL=0x%x\n",
+		       din,
+		       (readl(me173x_gpio0_base + 0xA00 +
+			      (176 / 16) * 16) >> (176 % 16)) & 1,
+		       (readl(me173x_gpio0_base + 0xA00 +
+			      (225 / 16) * 16) >> (225 % 16)) & 1,
+		       readl(me173x_peri_base + 0xC));
+	}
 }
 
 static int me173x_msdc_init_work_sdio(void *data)

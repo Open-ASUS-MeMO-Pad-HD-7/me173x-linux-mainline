@@ -59,7 +59,7 @@ unsigned long me173x_io_base_va;
 
 static struct me173x_msdc_dev *me173x_dev_single;
 
-int me173x_msdc1_irq = -1; /* virq of MSDC1 (SDIO), used by the MSDC IRQ handler */
+int me173x_msdc_sdio_irq = -1; /* virq of the MSDC3 SDIO host */
 
 void arch_clean_invalidate_cache_range(void *buf, unsigned long len)
 {
@@ -330,7 +330,7 @@ struct me173x_msdc_dev {
 	u8 *bounce;
 	dma_addr_t bounce_phys;
 	struct mutex lock;	/* serialises host + bounce buffer access */
-	bool is_sdio;		/* MSDC1 SDIO instance (MT6628 combo) */
+	bool is_sdio;		/* MSDC3 SDIO instance (MT6628 combo) */
 	int host_id;		/* host index: 0=eMMC, 1=SDIO */
 };
 
@@ -463,8 +463,8 @@ static void me173x_gpio_set_mode(int pin, int mode)
 	 * Vendor mt_set_gpio_mode_chip(): mode registers for all pins
 	 * are in the GPIO0 block, 5 pins per register, 3 bits per pin
 	 * (MAX_GPIO_MODE_PER_REG=5, GPIO_MODE_BITS=3).  Earlier code
-	 * used /16 x 2-bit fields and wrote garbage into other pins'
-	 * mode fields, leaving MSDC1 pins unmuxed (CMD8 timeout).
+		 * used /16 x 2-bit fields and wrote garbage into other pins'
+		 * mode fields, leaving the host pads unmuxed.
 	 */
 	void __iomem *reg = me173x_gpio0_base + 0xC00 + (pin / 5) * 16;
 	int bit = (pin % 5) * 3;
@@ -531,42 +531,13 @@ static int me173x_combo_pins_setup(struct device *dev)
 		return -ENOMEM;
 	}
 
-	/*
-	 * MSDC1 CMD/DAT pads per the asus89 DCT (cust_gpio_boot.h):
-	 * GPIO180/181/183/184/185/186 at mode 1 (DIN sampling showed
-	 * 183/184 toggling during commands; the 160..171 block muxed
-	 * before is a different peripheral).
-	 *
-	 * NOTE: GPIO129 must NOT be touched - it is the LCD
-	 * backlight PWM_1 pin (cust_gpio_usage.h), left running by
-	 * the bootloader; muxing it kills the backlight.  Its
-	 * toggling during SDIO init in the wide DIN sampling was
-	 * the backlight PWM, not an MSDC clock.
-	 */
-	/* MSDC3 pad candidates (DCT mode01 blocks); wide DIN sampling
-	 * on host 3 will show which of these actually carry CLK/CMD.
-	 */
-	for (pin = 160; pin <= 171; pin++)
-		me173x_gpio_set_mode(pin, 1);
-	/* MSDC3 candidate block (DCT mode01, pull-up): sampler showed
-	 * activity on 228/229 during host3 commands.
+	/* The asus89 DCT assigns MSDC3 to GPIO226..231 in mode 1 with
+	 * pull-ups. GPIO129 is the LCD backlight PWM and is never touched.
 	 */
 	for (pin = 226; pin <= 231; pin++) {
 		me173x_gpio_set_mode(pin, 1);
 		me173x_gpio_pull_enable(pin, 1);
 	}
-	me173x_gpio_set_mode(180, 1);
-	me173x_gpio_pull_enable(180, 1); /* pull-up */
-	me173x_gpio_set_mode(181, 1);
-	me173x_gpio_pull_enable(181, 1);
-	me173x_gpio_set_mode(183, 1);
-	me173x_gpio_pull_enable(183, 1);
-	me173x_gpio_set_mode(184, 1);
-	me173x_gpio_pull_disable(184);
-	me173x_gpio_set_mode(185, 1);
-	me173x_gpio_pull_enable(185, 1);
-	me173x_gpio_set_mode(186, 1);
-	me173x_gpio_pull_enable(186, 1);
 
 	/* Combo PMU_EN (GPIO176) and RST (GPIO225): GPIO out, driven low. */
 	me173x_gpio_set_mode(176, 0);
@@ -578,14 +549,13 @@ static int me173x_combo_pins_setup(struct device *dev)
 	me173x_gpio_set_dir_out(225);
 	me173x_gpio_set_out(225, 0);
 
-	/* Readback diagnostics: modes of MSDC1 pads + PMU/RST state. */
+	/* Read back only the confirmed MSDC3 and combo control pins. */
 	{
-		static const int msdc1_pins[] = { 180, 181, 183, 184, 185, 186 };
 		unsigned int dout176, dout225;
 		unsigned int i;
 
-		for (i = 0; i < ARRAY_SIZE(msdc1_pins); i++) {
-			int p = msdc1_pins[i];
+		for (i = 226; i <= 231; i++) {
+			int p = i;
 			void __iomem *reg = me173x_gpio0_base +
 				0xC00 + (p / 5) * 16;
 			unsigned int m = (readl(reg) >> ((p % 5) * 3)) & 7;
@@ -605,24 +575,30 @@ static int me173x_combo_pins_setup(struct device *dev)
 static void me173x_combo_power_on(void)
 {
 	/*
-	 * MT6628 power sequence (mtk_wcn_cmb_hw.c): the LDO rail is
-	 * always on on this board (no LDO_EN pin in the asus89 DCT),
-	 * then PMU low + RST low (already driven by pin setup), PMU
-	 * high, RST high, with the DFT stable times.
+	 * MT6628 power sequence (mtk_wcn_cmb_hw.c): the asus89 DCT
+	 * defines no separate LDO_EN GPIO; sequence PMU low + RST low
+	 * (already driven by pin setup), PMU high, then RST high.
 	 */
 	msleep(100); /* DFT_LDO_STABLE_TIME */
-	/* Export PMIC RTC 32K to the combo chip (vendor pwr_on step 2);
-	 * without it the MT6628 ROM never boots and SDIO stays silent.
-	 * The wrap FSM was left running by the bootloader.
+	/* Mirror the vendor sequence and read back the PMIC rail-status
+	 * registers through WACS2 while it is ready.  This is read-only;
+	 * it will show whether the RF-related rails are enabled at boot.
 	 */
 	{
 		int tries, ret = -ENODEV;
+		u32 status0 = 0, status1 = 0, pgstatus = 0;
 
 		for (tries = 0; tries < 40 && !me173x_pwrap_ready(); tries++)
 			msleep(50);
-		if (me173x_pwrap_ready())
+		if (me173x_pwrap_ready()) {
 			ret = me173x_pwrap_rtc_export_32k_gps();
+			if (!me173x_pwrap_read(0x013e, &status0) &&
+			    !me173x_pwrap_read(0x0140, &status1))
+				me173x_pwrap_read(0x0142, &pgstatus);
+		}
 		pr_err("me173x-msdc-sdio: RTC 32K export ret=%d\n", ret);
+		pr_err("me173x-msdc-sdio: PMIC STATUS0=0x%04x STATUS1=0x%04x PGSTATUS=0x%04x (VRF28/18, VTCXO, VIO18, VGPx, VIO28)\n",
+		       status0, status1, pgstatus);
 	}
 	msleep(100); /* DFT_RTC_STABLE_TIME */
 	msleep(10); /* DFT_OFF_STABLE_TIME */
@@ -636,25 +612,19 @@ static void me173x_combo_power_on(void)
 		      (176 / 16) * 16) >> (176 % 16)) & 1,
 	       (readl(me173x_gpio0_base + 0x800 +
 		      (225 / 16) * 16) >> (225 % 16)) & 1);
-	/* Pad-level diagnostics (DIN array at +0xA00, /16 indexing):
-	 * PMU/RST DIN shows whether the outputs reach the pads, the
-	 * 160..171 DIN mask shows idle levels of the MSDC1 CMD/DAT
-	 * lines (pulled up = chip side alive), and PERI_MSDC_SRCSEL
-	 * shows the MSDC clock mux the firmware left behind (the LK
-	 * msdc_config_clksrc hardware write is #if 0'd out). */
+	/* Read the confirmed MSDC3 DIN pins and host clock gate state. */
 	{
-		static const int msdc1_pins[] = { 180, 181, 183, 184, 185, 186 };
 		unsigned int din = 0;
 		unsigned int i;
 
-		for (i = 0; i < ARRAY_SIZE(msdc1_pins); i++) {
-			int p = msdc1_pins[i];
+		for (i = 226; i <= 231; i++) {
+			int p = i;
 
 			if ((readl(me173x_gpio0_base + 0xA00 +
 				   (p / 16) * 16) >> (p % 16)) & 1)
-				din |= 1u << i;
+				din |= 1u << (i - 226);
 		}
-		pr_err("me173x-msdc-sdio: DIN[180,181,183,184,185,186] mask=0x%x PMU176 din=%u RST225 din=%u PERI_MSDC_SRCSEL=0x%x PERI_PDN0_STA=0x%x (MSDC1 gate open=%u)\n",
+		pr_err("me173x-msdc-sdio: MSDC3 DIN[226..231]=0x%x PMU176 din=%u RST225 din=%u PERI_MSDC_SRCSEL=0x%x PERI_PDN0_STA=0x%x (MSDC3 gate open=%u)\n",
 		       din,
 		       (readl(me173x_gpio0_base + 0xA00 +
 			      (176 / 16) * 16) >> (176 % 16)) & 1,
@@ -734,15 +704,13 @@ static int me173x_msdc_init_work_sdio(void *data)
 	{
 		int b;
 
-		pr_err("me173x-msdc-sdio: DIN wide sampling: samples=%lu\n",
+		pr_err("me173x-msdc-sdio: MSDC3 DIN samples=%lu\n",
 		       me173x_din_samples);
-		for (b = 0; b < 240; b++)
-			if (me173x_din_trans[b] || me173x_din_trans_send[b] ||
-			    (me173x_din_high[b] && me173x_din_high[b] < me173x_din_samples))
-				pr_err("me173x-msdc-sdio: pin %d trans_wait=%u trans_send=%u high=%lu\n",
-				       b, me173x_din_trans[b],
-				       me173x_din_trans_send[b],
-				       me173x_din_high[b]);
+		for (b = 226; b <= 231; b++)
+			pr_err("me173x-msdc-sdio: pin %d trans_wait=%u trans_send=%u high=%lu\n",
+			       b, me173x_din_trans[b],
+			       me173x_din_trans_send[b],
+			       me173x_din_high[b]);
 	}
 	if (err) {
 		dev_err(&pdev->dev, "mmc_init_card(3) failed %d\n", err);
@@ -976,7 +944,7 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, dev);
 
 	/*
-	 * Register the MSDC IRQ (SPI 39) so completions are handled the
+		 * Register the MSDC IRQ so completions are handled the
 	 * Android way instead of leaving the line unhandled (spurious
 	 * storms) while polling.  INTEN is fully masked by host init, so
 	 * nothing fires until DMA transfers unmask their completion bits.
@@ -989,7 +957,7 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 			return irq;
 		}
 		if (dev->is_sdio)
-			me173x_msdc1_irq = irq;
+			me173x_msdc_sdio_irq = irq;
 		err = devm_request_irq(&pdev->dev, irq, me173x_msdc_irq,
 				       IRQF_TRIGGER_LOW, "me173x-msdc", dev);
 		if (err) {

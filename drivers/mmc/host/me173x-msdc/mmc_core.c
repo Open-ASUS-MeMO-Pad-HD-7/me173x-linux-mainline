@@ -4027,7 +4027,7 @@ int mmc_init_card(struct mmc_host *host, struct mmc_card *card)
     if (err != MMC_ERR_NONE) {        
         err = mmc_send_op_cond(host, 0, &ocr);
         if (err != MMC_ERR_NONE) {
-            printf("[SD%d] Fail in SEND_IF_COND cmd\n", id);
+            printf("[SD%d] Fail in SEND_OP_COND cmd\n", id);
             goto out;
         }
         mmc_card_set_mmc(card);
@@ -4223,4 +4223,3 @@ int mmc_legacy_init(int verbose)
 #endif
 
 //#endif	/* CONFIG_MMC */
-

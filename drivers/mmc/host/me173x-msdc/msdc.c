@@ -3393,8 +3393,11 @@ int msdc_init(struct mmc_host *host, int id)
     priv->active_head = NULL;
     priv->active_tail = NULL;
 #endif 
-    priv->dsmpl       = msdc_cap.data_edge;
-    priv->rsmpl       = msdc_cap.cmd_edge;
+    /* MSDC3 (combo SDIO) samples on falling edges in stock
+     * (asus89 board.c msdc3_hw); other hosts use the cust edges.
+     */
+    priv->dsmpl       = (id == 3) ? MSDC_SMPL_FALLING : msdc_cap.data_edge;
+    priv->rsmpl       = (id == 3) ? MSDC_SMPL_FALLING : msdc_cap.cmd_edge;
 
 #if MSDC_USE_DMA_MODE
     cfg->sg      = &priv->sg[0];
@@ -3446,12 +3449,17 @@ int msdc_init(struct mmc_host *host, int id)
 	#else
 	msdc_set_smt(host,1);
 	#endif
-    /* set clk, cmd, dat pad driving */
-    msdc_set_driving(host, msdc_cap.clk_drv, msdc_cap.cmd_drv, msdc_cap.dat_drv);
+    /* set clk, cmd, dat pad driving (stock msdc3_hw: 3/3/3) */
+    if (id == 3)
+        msdc_set_driving(host, 3, 3, 3);
+    else
+        msdc_set_driving(host, msdc_cap.clk_drv, msdc_cap.cmd_drv, msdc_cap.dat_drv);
 
-    /* set sampling edge */
-    MSDC_SET_FIELD(MSDC_IOCON, MSDC_IOCON_RSPL, msdc_cap.cmd_edge);
-    MSDC_SET_FIELD(MSDC_IOCON, MSDC_IOCON_DSPL, msdc_cap.data_edge);
+    /* set sampling edge (stock msdc3_hw: falling on all paths) */
+    MSDC_SET_FIELD(MSDC_IOCON, MSDC_IOCON_RSPL,
+                   (id == 3) ? MSDC_SMPL_FALLING : msdc_cap.cmd_edge);
+    MSDC_SET_FIELD(MSDC_IOCON, MSDC_IOCON_DSPL,
+                   (id == 3) ? MSDC_SMPL_FALLING : msdc_cap.data_edge);
 
     /* write crc timeout detection */
     MSDC_SET_FIELD(MSDC_PATCH_BIT0, 1 << 30, 1);

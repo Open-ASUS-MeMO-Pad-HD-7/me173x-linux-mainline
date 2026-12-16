@@ -517,6 +517,27 @@ static int me173x_combo_pins_setup(struct device *dev)
 	me173x_gpio_pull_disable(225);
 	me173x_gpio_set_dir_out(225);
 	me173x_gpio_set_out(225, 0);
+
+	/* Readback diagnostics: mode of MSDC1-block pins + PMU/RST state. */
+	{
+		unsigned int modes = 0;
+		unsigned int dout176, dout225;
+
+		for (pin = 160; pin <= 171; pin++) {
+			void __iomem *reg = me173x_gpio_base_for_pin(pin) +
+				0xC00 + (pin / 16) * 16;
+			unsigned int m = (readl(reg) >> ((pin % 16) * 2)) & 3;
+
+			if (m == 1)
+				modes |= 1u << (pin - 160);
+		}
+		dout176 = (readl(me173x_gpio_base_for_pin(176) + 0x800 +
+				 (176 / 32) * 16) >> (176 % 32)) & 1;
+		dout225 = (readl(me173x_gpio_base_for_pin(225) + 0x800 +
+				 (225 / 32) * 16) >> (225 % 32)) & 1;
+		pr_err("me173x-msdc-sdio: pin modes 160-171 mask=0x%x PMU176 dout=%u RST225 dout=%u\n",
+		       modes, dout176, dout225);
+	}
 	return 0;
 }
 
@@ -554,12 +575,14 @@ static int me173x_msdc_init_work_sdio(void *data)
 	dev->host = host;
 
 	me173x_combo_power_on();
+	pr_err("me173x-msdc-sdio: combo power on done\n");
 
 	err = mmc_init_host(host, 1);
 	if (err) {
 		dev_err(&pdev->dev, "mmc_init_host(1) failed %d\n", err);
 		return err;
 	}
+	pr_err("me173x-msdc-sdio: host1 init ok\n");
 
 	err = mmc_init_card(host, card);
 	if (err) {

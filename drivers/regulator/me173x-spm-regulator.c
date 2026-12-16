@@ -74,10 +74,32 @@ static int me173x_spm_list_voltage(struct regulator_dev *rdev,
 	return me173x_vcore_voltages[selector];
 }
 
+/* The DVS buck is always on in hardware; voltage level is the control.
+ * Without enable/is_enabled the core refuses set_voltage with -EPERM
+ * (regulator never becomes "enabled" from the core's point of view).
+ */
+static int me173x_spm_enable(struct regulator_dev *rdev)
+{
+	return 0;
+}
+
+static int me173x_spm_disable(struct regulator_dev *rdev)
+{
+	return 0;
+}
+
+static int me173x_spm_is_enabled(struct regulator_dev *rdev)
+{
+	return 1;
+}
+
 static const struct regulator_ops me173x_spm_reg_ops = {
 	.set_voltage_sel = me173x_spm_set_voltage_sel,
 	.get_voltage_sel = me173x_spm_get_voltage_sel,
 	.list_voltage = me173x_spm_list_voltage,
+	.enable = me173x_spm_enable,
+	.disable = me173x_spm_disable,
+	.is_enabled = me173x_spm_is_enabled,
 };
 
 static const struct regulator_desc me173x_spm_desc = {

@@ -32,6 +32,7 @@
 #include <linux/tty_flip.h>
 #include <linux/kfifo.h>
 #include <linux/mutex.h>
+#include <linux/atomic.h>
 
 #include "platform.h"
 #include "usb_flags.h"
@@ -157,7 +158,12 @@ static void me173x_logger_dump_dev(void)
  */
 static struct tty_driver *me173x_tty_driver;
 static struct tty_port me173x_tty_port;
-static volatile bool me173x_tty_is_open;
+static atomic_t me173x_tty_open_count = ATOMIC_INIT(0);
+
+static bool me173x_tty_is_open(void)
+{
+	return atomic_read(&me173x_tty_open_count) > 0;
+}
 static DECLARE_KFIFO(me173x_tx_fifo, unsigned char, 4096);
 static DEFINE_MUTEX(me173x_tx_lock);
 
@@ -166,8 +172,9 @@ static int me173x_tty_open(struct tty_struct *tty, struct file *filp)
 	int ret = tty_port_open(&me173x_tty_port, tty, filp);
 
 	if (!ret) {
-		me173x_tty_is_open = true;
-		pr_info("me173x-tty: open\n");
+		int c = atomic_inc_return(&me173x_tty_open_count);
+
+		pr_info("me173x-tty: open count=%d\n", c);
 	}
 	return ret;
 }
@@ -175,8 +182,13 @@ static int me173x_tty_open(struct tty_struct *tty, struct file *filp)
 static void me173x_tty_close(struct tty_struct *tty, struct file *filp)
 {
 	tty_port_close(&me173x_tty_port, tty, filp);
-	me173x_tty_is_open = false;
-	pr_info("me173x-tty: close\n");
+	{
+		int c = atomic_dec_return(&me173x_tty_open_count);
+
+		if (c < 0)
+			atomic_set(&me173x_tty_open_count, 0);
+		pr_info("me173x-tty: close count=%d\n", c);
+	}
 }
 
 static ssize_t me173x_tty_write(struct tty_struct *tty, const u8 *buf,
@@ -239,6 +251,7 @@ static int me173x_tty_tiocmset(struct tty_struct *tty, unsigned int set,
 
 static void me173x_tty_hangup(struct tty_struct *tty)
 {
+	pr_info("me173x-tty: hangup\n");
 	tty_port_hangup(&me173x_tty_port);
 }
 
@@ -289,8 +302,12 @@ static void me173x_tty_feed_rx(void)
 	int n, i;
 
 	n = mt_usbtty_read_nowait(buf, sizeof(buf));
-	if (n <= 0 || !me173x_tty_is_open)
+	if (n <= 0)
 		return;
+	if (!me173x_tty_is_open()) {
+		pr_info("me173x-tty: discard rx %d bytes (closed)\n", n);
+		return;
+	}
 	for (i = 0; i < n; i++)
 		tty_insert_flip_char(&me173x_tty_port, (u8)buf[i], TTY_NORMAL);
 	tty_flip_buffer_push(&me173x_tty_port);
@@ -394,7 +411,7 @@ static int me173x_logger_thread_fn(void *data)
 		me173x_tty_feed_rx();
 
 		/* Host opened the port: replay printk ring from the start. */
-		if (!me173x_tty_is_open && (g_usb_port_state & 1) && !dtr_prev) {
+		if (!me173x_tty_is_open() && (g_usb_port_state & 1) && !dtr_prev) {
 			seq = 0;
 			pr_info("me173x-logger: DTR rising, replaying printk ring\n");
 			me173x_logger_dump_dev();
@@ -402,7 +419,7 @@ static int me173x_logger_thread_fn(void *data)
 		dtr_prev = (g_usb_port_state & 1) != 0;
 
 
-		if (!me173x_tty_is_open &&
+		if (!me173x_tty_is_open() &&
 		    printk_get_next_message(&pmsg, seq, true, false)) {
 			/* Queue without per-char polling (usbdl_poll at loop
 			 * top services the endpoint); per-char flush made

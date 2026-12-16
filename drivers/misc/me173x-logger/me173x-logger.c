@@ -28,6 +28,10 @@
 #include <linux/namei.h>
 #include <linux/string.h>
 #include <linux/err.h>
+#include <linux/tty.h>
+#include <linux/tty_flip.h>
+#include <linux/kfifo.h>
+#include <linux/mutex.h>
 
 #include "platform.h"
 #include "usb_flags.h"
@@ -36,6 +40,7 @@
 extern int usbdl_init (void);
 extern void usbdl_poll (void);
 extern void mt_usbtty_putc (const char c, int flush);
+extern int mt_usbtty_read_nowait (char *buf, int max);
 extern void mt_usb_connect_internal (void);
 extern void mt_usb_disconnect_internal (void);
 extern int usb_configured;
@@ -140,6 +145,166 @@ static void me173x_logger_dump_dev(void)
 	filp_close(f, NULL);
 }
 
+/*
+ * Bidirectional USB serial tty (/dev/ttyME173X) over the log CDC.
+ * The LK stack already receives host bytes into its input ring
+ * (ep_to_buf in usbdl_poll); this tty exposes both directions so a
+ * getty can run on the same cable as the printk log.  The logger
+ * thread is the single producer into the USB output ring: tty
+ * writers queue into a kfifo, the thread drains it with putc.
+ * While the tty is open, printk streaming is suspended so shell
+ * traffic is not interleaved with log lines in the same stream.
+ */
+static struct tty_driver *me173x_tty_driver;
+static struct tty_port me173x_tty_port;
+static volatile bool me173x_tty_is_open;
+static DECLARE_KFIFO(me173x_tx_fifo, unsigned char, 4096);
+static DEFINE_MUTEX(me173x_tx_lock);
+
+static int me173x_tty_open(struct tty_struct *tty, struct file *filp)
+{
+	int ret = tty_port_open(&me173x_tty_port, tty, filp);
+
+	if (!ret)
+		me173x_tty_is_open = true;
+	return ret;
+}
+
+static void me173x_tty_close(struct tty_struct *tty, struct file *filp)
+{
+	tty_port_close(&me173x_tty_port, tty, filp);
+	me173x_tty_is_open = false;
+}
+
+static ssize_t me173x_tty_write(struct tty_struct *tty, const u8 *buf,
+				size_t count)
+{
+	int written = 0;
+
+	while (written < count) {
+		unsigned int n;
+
+		mutex_lock(&me173x_tx_lock);
+		n = kfifo_in(&me173x_tx_fifo, buf + written, count - written);
+		mutex_unlock(&me173x_tx_lock);
+		if (n) {
+			written += n;
+			continue;
+		}
+		if (signal_pending(current))
+			break;
+		msleep(1);
+	}
+	return written;
+}
+
+static unsigned int me173x_tty_write_room(struct tty_struct *tty)
+{
+	return kfifo_avail(&me173x_tx_fifo);
+}
+
+static unsigned int me173x_tty_chars_in_buffer(struct tty_struct *tty)
+{
+	return kfifo_len(&me173x_tx_fifo);
+}
+
+static void me173x_tty_set_termios(struct tty_struct *tty,
+				   const struct ktermios *old)
+{
+}
+
+static void me173x_tty_hangup(struct tty_struct *tty)
+{
+	tty_port_hangup(&me173x_tty_port);
+}
+
+static const struct tty_operations me173x_tty_ops = {
+	.open = me173x_tty_open,
+	.close = me173x_tty_close,
+	.write = me173x_tty_write,
+	.write_room = me173x_tty_write_room,
+	.chars_in_buffer = me173x_tty_chars_in_buffer,
+	.set_termios = me173x_tty_set_termios,
+	.hangup = me173x_tty_hangup,
+};
+
+static void me173x_tty_feed_rx(void)
+{
+	char buf[128];
+	int n, i;
+
+	n = mt_usbtty_read_nowait(buf, sizeof(buf));
+	if (n <= 0 || !me173x_tty_is_open)
+		return;
+	for (i = 0; i < n; i++)
+		tty_insert_flip_char(&me173x_tty_port, (u8)buf[i], TTY_NORMAL);
+	tty_flip_buffer_push(&me173x_tty_port);
+}
+
+static void me173x_tty_drain_tx(void)
+{
+	unsigned char buf[128];
+	unsigned int n;
+	int i;
+
+	mutex_lock(&me173x_tx_lock);
+	while ((n = kfifo_out(&me173x_tx_fifo, buf, sizeof(buf))) > 0) {
+		for (i = 0; i < n; i++)
+			mt_usbtty_putc(buf[i], 0);
+	}
+	mutex_unlock(&me173x_tx_lock);
+}
+
+static int me173x_tty_register(void)
+{
+	struct tty_driver *drv;
+	struct device *dev;
+	int ret;
+
+	tty_port_init(&me173x_tty_port);
+
+	drv = tty_alloc_driver(1, TTY_DRIVER_DYNAMIC_DEV);
+	if (IS_ERR(drv))
+		return PTR_ERR(drv);
+
+	drv->driver_name = "me173x-tty";
+	drv->name = "ttyME173X";
+	drv->type = TTY_DRIVER_TYPE_SERIAL;
+	drv->subtype = SERIAL_TYPE_NORMAL;
+	drv->init_termios = tty_std_termios;
+	tty_set_operations(drv, &me173x_tty_ops);
+
+	ret = tty_register_driver(drv);
+	if (ret) {
+		tty_driver_kref_put(drv);
+		tty_port_destroy(&me173x_tty_port);
+		return ret;
+	}
+
+	dev = tty_port_register_device(&me173x_tty_port, drv, 0, NULL);
+	if (IS_ERR(dev)) {
+		ret = PTR_ERR(dev);
+		tty_unregister_driver(drv);
+		tty_driver_kref_put(drv);
+		tty_port_destroy(&me173x_tty_port);
+		return ret;
+	}
+
+	me173x_tty_driver = drv;
+	return 0;
+}
+
+static void me173x_tty_unregister(void)
+{
+	if (!me173x_tty_driver)
+		return;
+	tty_port_unregister_device(&me173x_tty_port, me173x_tty_driver, 0);
+	tty_unregister_driver(me173x_tty_driver);
+	tty_driver_kref_put(me173x_tty_driver);
+	tty_port_destroy(&me173x_tty_port);
+	me173x_tty_driver = NULL;
+}
+
 static int me173x_logger_thread_fn(void *data)
 {
 	struct lk_printk_message pmsg = { .pbufs = &lk_pbufs };
@@ -166,8 +331,12 @@ static int me173x_logger_thread_fn(void *data)
 			pr_info("me173x-logger: host configured the gadget\n");
 		}
 
+		/* Shell tty traffic rides the same CDC endpoint pair. */
+		me173x_tty_drain_tx();
+		me173x_tty_feed_rx();
+
 		/* Host opened the port: replay printk ring from the start. */
-		if ((g_usb_port_state & 1) && !dtr_prev) {
+		if (!me173x_tty_is_open && (g_usb_port_state & 1) && !dtr_prev) {
 			seq = 0;
 			pr_info("me173x-logger: DTR rising, replaying printk ring\n");
 			me173x_logger_dump_dev();
@@ -175,7 +344,8 @@ static int me173x_logger_thread_fn(void *data)
 		dtr_prev = (g_usb_port_state & 1) != 0;
 
 
-		if (printk_get_next_message(&pmsg, seq, true, false)) {
+		if (!me173x_tty_is_open &&
+		    printk_get_next_message(&pmsg, seq, true, false)) {
 			/* Queue without per-char polling (usbdl_poll at loop
 			 * top services the endpoint); per-char flush made
 			 * replay far too slow to catch up before a panic.
@@ -224,6 +394,10 @@ static int __init me173x_logger_init(void)
 	me173x_flag_hw_ready = 1;
 	pr_info("me173x-logger: connected, waiting for host enumeration\n");
 
+	ret = me173x_tty_register();
+	if (ret)
+		pr_warn("me173x-logger: tty register failed %d (log only)\n", ret);
+
 	me173x_logger_thread = kthread_run(me173x_logger_thread_fn, NULL,
 					   "me173x-logger");
 	if (IS_ERR(me173x_logger_thread)) {
@@ -240,6 +414,7 @@ static void __exit me173x_logger_exit(void)
 {
 	if (me173x_logger_thread)
 		kthread_stop(me173x_logger_thread);
+	me173x_tty_unregister();
 }
 module_exit(me173x_logger_exit);
 

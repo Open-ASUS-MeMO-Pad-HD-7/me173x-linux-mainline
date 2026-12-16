@@ -103,6 +103,7 @@ extern int mt_usbtty_tstc (void);
 extern int mt_usbtty_getc (void);
 extern int mt_usbtty_getcn (int count, char *buf);
 extern void mt_usbtty_putc (const char c, int flush);
+extern int mt_usbtty_read_nowait (char *buf, int max);
 extern void mt_usbtty_putcn (int count, char *buf, int flush);
 extern void mt_usbtty_puts (const char *str);
 extern int mt_usbtty_query_data_size (void);

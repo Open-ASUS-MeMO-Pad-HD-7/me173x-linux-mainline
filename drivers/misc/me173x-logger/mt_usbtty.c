@@ -847,6 +847,16 @@ mt_usbtty_putcn (int count, char *buf, int flush)
     return;
 }
 
+/* Non-blocking drain for the kernel tty glue (me173x-logger.c):
+ * returns up to @max already-received bytes without polling. */
+int
+mt_usbtty_read_nowait (char *buf, int max)
+{
+    if (usb_input_buffer.size <= 0)
+        return 0;
+    return buf_pop (&usb_input_buffer, buf, max);
+}
+
 void
 mt_usbtty_puts (const char *str)
 {

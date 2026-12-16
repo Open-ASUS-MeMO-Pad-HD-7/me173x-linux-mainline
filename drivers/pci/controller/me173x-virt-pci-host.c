@@ -15,7 +15,7 @@
  * The bus is discovered entirely through config-space reads served
  * by the fake pci_ops below; the functions are driven by the
  * me173x-modem driver over the SDIO/WMT transport, not via BARs.
- * Device names in lspci come from vendor id 1735 in pci.ids (see
+ * Device names in lspci come from vendor id 4d45 in pci.ids (see
  * the me173x-pci.ids snippet in the workspace tools directory).
  */
 #include <linux/pci.h>
@@ -24,7 +24,7 @@
 #include <linux/slab.h>
 #include <linux/module.h>
 
-#define ME173X_PCI_VENDOR_ID	0x1735
+#define ME173X_PCI_VENDOR_ID	0x4D45 /* "ME", unallocated in pci.ids */
 
 struct me173x_pci_func {
 	u16 device;

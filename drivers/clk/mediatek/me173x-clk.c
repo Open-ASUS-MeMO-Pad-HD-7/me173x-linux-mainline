@@ -51,8 +51,12 @@ static unsigned long me173x_cpu_recalc_rate(struct clk_hw *hw,
 	if (con1 >= 0x810A0000 && con1 < 0x820A0000)
 		return 520000000UL +
 		       ((con1 - 0x810A0000) / 0x2000) * 6500000UL;
-	return 260000000UL +
-	       ((con1 - 0x820A0000) / 0x2000) * 3250000UL;
+	/*
+	 * Bootloader-programmed CON1 does not follow the DVFS encoding
+	 * above; clamp to the boot OPP so cpufreq-dt starts from a
+	 * sane rate (first transition reprograms CON1 in DVFS form).
+	 */
+	return 988000000UL;
 }
 
 static int me173x_cpu_determine_rate(struct clk_hw *hw,

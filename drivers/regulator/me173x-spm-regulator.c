@@ -64,9 +64,18 @@ static int me173x_spm_get_voltage_sel(struct regulator_dev *rdev)
 	return 3 - level;
 }
 
+static int me173x_spm_list_voltage(struct regulator_dev *rdev,
+				   unsigned int selector)
+{
+	if (selector >= ARRAY_SIZE(me173x_vcore_voltages))
+		return -EINVAL;
+	return me173x_vcore_voltages[selector];
+}
+
 static const struct regulator_ops me173x_spm_reg_ops = {
 	.set_voltage_sel = me173x_spm_set_voltage_sel,
 	.get_voltage_sel = me173x_spm_get_voltage_sel,
+	.list_voltage = me173x_spm_list_voltage,
 };
 
 static const struct regulator_desc me173x_spm_desc = {

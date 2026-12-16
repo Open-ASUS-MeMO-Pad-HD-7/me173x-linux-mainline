@@ -1489,6 +1489,8 @@ void udc_enable (struct mt_dev *device)
 {
     struct mt_ep *ep;
 
+    pr_err("me173x-usb: udc_enable enter\n");
+
     if (!USB_FLAG_HW_READY) {
         mt_usb_phy_recover ();
 
@@ -1505,7 +1507,9 @@ void udc_enable (struct mt_dev *device)
 
     if (!USB_FLAG_HW_READY) {
         /* reset USB hardware */
+        pr_err("me173x-usb: udc_enable calling mt_udc_reset\n");
         mt_udc_reset();
+        pr_err("me173x-usb: udc_enable reset done\n");
     }
 
     return;

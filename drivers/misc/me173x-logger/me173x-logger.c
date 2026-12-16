@@ -209,6 +209,7 @@ static int __init me173x_logger_init(void)
 		pr_err("me173x-logger: ioremap failed\n");
 		return -ENOMEM;
 	}
+	pr_err("me173x-logger: ioremap ok\n");
 
 	me173x_flag_magic = 0x474C4F47U; /* USB_FLAG_MAGIC */
 	me173x_flag_hw_ready = 0;
@@ -216,6 +217,7 @@ static int __init me173x_logger_init(void)
 	me173x_flag_replay = 0;
 
 	mt_usb_phy_poweron();
+	pr_err("me173x-logger: phy ok\n");
 	ret = usbdl_init();
 	if (ret)
 		pr_warn("me173x-logger: usbdl_init returned %d\n", ret);

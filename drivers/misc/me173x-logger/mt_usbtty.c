@@ -632,7 +632,9 @@ usbdl_init (void)
                   me173x_usb_alloc_urb (mt_usb_device, &mt_usb_ep[i]);
       }
 
+    pr_err("me173x-usb: usbdl_init calling udc_enable\n");
     udc_enable (mt_usb_device);
+    pr_err("me173x-usb: usbdl_init udc_enable done\n");
     return 0;
 }
 

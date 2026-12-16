@@ -1854,7 +1854,7 @@ out:
 }
 
 #ifdef FEATURE_MMC_SDIO
-int mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,	
+int lk_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,	
     unsigned addr, u8 in, u8* out)
 {
     struct mmc_command cmd;
@@ -1893,7 +1893,7 @@ int mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,
     return MMC_ERR_NONE;
 }
 
-int mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
+int lk_mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
 	unsigned addr, int incr_addr, u8 *buf, unsigned blocks, unsigned blksz)
 {
     int err;
@@ -1913,7 +1913,7 @@ int mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
     return err;
 }
 
-static unsigned int mmc_sdio_max_byte_size(struct sdio_func *func)
+static unsigned int lk_mmc_sdio_max_byte_size(struct sdio_func *func)
 {
 	unsigned mval =	min(func->card->host->max_seg_size,
 			    func->card->host->max_blk_size);
@@ -1922,7 +1922,7 @@ static unsigned int mmc_sdio_max_byte_size(struct sdio_func *func)
 }
 
 /* Split an arbitrarily sized data transfer into several IO_RW_EXTENDED commands. */
-static int mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
+static int lk_mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
 	unsigned addr, int incr_addr, u8 *buf, unsigned size)
 {
 	unsigned remainder = size;
@@ -1930,7 +1930,7 @@ static int mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
 	int ret;
 
 	/* Do the bulk of the transfer using block mode (if supported). */
-	if (func->card->cccr.multi_block && (size > mmc_sdio_max_byte_size(func))) {
+	if (func->card->cccr.multi_block && (size > lk_mmc_sdio_max_byte_size(func))) {
 		/* Blocks per command is limited by host count, host transfer
 		 * size (we only use a single sg entry) and the maximum for
 		 * IO_RW_EXTENDED of 511 blocks. */
@@ -1946,7 +1946,7 @@ static int mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
 				blocks = max_blocks;
 			size = blocks * func->cur_blksize;
 
-			ret = mmc_io_rw_extended(func->card, write,
+			ret = lk_mmc_io_rw_extended(func->card, write,
 				func->num, addr, incr_addr, buf,
 				blocks, func->cur_blksize);
 			if (ret)
@@ -1961,9 +1961,9 @@ static int mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
 
 	/* Write the remainder using byte mode. */
 	while (remainder > 0) {
-		size = min(remainder, mmc_sdio_max_byte_size(func));
+		size = min(remainder, lk_mmc_sdio_max_byte_size(func));
 
-		ret = mmc_io_rw_extended(func->card, write, func->num, addr,
+		ret = lk_mmc_io_rw_extended(func->card, write, func->num, addr,
 			 incr_addr, buf, 1, size);
 		if (ret)
 			return ret;
@@ -1976,31 +1976,31 @@ static int mmc_sdio_io_rw_ext_helper(struct sdio_func *func, int write,
 	return 0;
 }
 
-int mmc_sdio_memcpy_fromio(struct sdio_func *func, void *dst,
+int lk_mmc_sdio_memcpy_fromio(struct sdio_func *func, void *dst,
 	unsigned int addr, int count)
 {
-	return mmc_sdio_io_rw_ext_helper(func, 0, addr, 1, dst, count);
+	return lk_mmc_sdio_io_rw_ext_helper(func, 0, addr, 1, dst, count);
 }
 
-int mmc_sdio_memcpy_toio(struct sdio_func *func, unsigned int addr,
+int lk_mmc_sdio_memcpy_toio(struct sdio_func *func, unsigned int addr,
 	void *src, int count)
 {
-	return mmc_sdio_io_rw_ext_helper(func, 1, addr, 1, src, count);
+	return lk_mmc_sdio_io_rw_ext_helper(func, 1, addr, 1, src, count);
 }
 
-int mmc_sdio_readsb(struct sdio_func *func, void *dst, unsigned int addr,
+int lk_mmc_sdio_readsb(struct sdio_func *func, void *dst, unsigned int addr,
 	int count)
 {
-	return mmc_sdio_io_rw_ext_helper(func, 0, addr, 0, dst, count);
+	return lk_mmc_sdio_io_rw_ext_helper(func, 0, addr, 0, dst, count);
 }
 
-int mmc_sdio_writesb(struct sdio_func *func, unsigned int addr, void *src,
+int lk_mmc_sdio_writesb(struct sdio_func *func, unsigned int addr, void *src,
 	int count)
 {
-	return mmc_sdio_io_rw_ext_helper(func, 1, addr, 0, src, count);
+	return lk_mmc_sdio_io_rw_ext_helper(func, 1, addr, 0, src, count);
 }
 
-u16 mmc_sdio_readw(struct sdio_func *func, unsigned int addr, int *err_ret)
+u16 lk_mmc_sdio_readw(struct sdio_func *func, unsigned int addr, int *err_ret)
 {
 	int ret;
 	u16 tmp;
@@ -2008,7 +2008,7 @@ u16 mmc_sdio_readw(struct sdio_func *func, unsigned int addr, int *err_ret)
 	if (err_ret)
 		*err_ret = 0;
 
-	ret = mmc_sdio_memcpy_fromio(func, func->tmpbuf, addr, 2);
+	ret = lk_mmc_sdio_memcpy_fromio(func, func->tmpbuf, addr, 2);
 	if (ret) {
 		if (err_ret)
 			*err_ret = ret;
@@ -2020,18 +2020,18 @@ u16 mmc_sdio_readw(struct sdio_func *func, unsigned int addr, int *err_ret)
 	return tmp;
 }
 
-void mmc_sdio_writew(struct sdio_func *func, u16 b, unsigned int addr, int *err_ret)
+void lk_mmc_sdio_writew(struct sdio_func *func, u16 b, unsigned int addr, int *err_ret)
 {
 	int ret;
 
     memcpy(&func->tmpbuf[0], &b, sizeof(u16));
 
-	ret = mmc_sdio_memcpy_toio(func, addr, func->tmpbuf, 2);
+	ret = lk_mmc_sdio_memcpy_toio(func, addr, func->tmpbuf, 2);
 	if (err_ret)
 		*err_ret = ret;
 }
 
-u32 mmc_sdio_readl(struct sdio_func *func, unsigned int addr, int *err_ret)
+u32 lk_mmc_sdio_readl(struct sdio_func *func, unsigned int addr, int *err_ret)
 {
 	int ret;
 	u32 tmp;
@@ -2039,7 +2039,7 @@ u32 mmc_sdio_readl(struct sdio_func *func, unsigned int addr, int *err_ret)
 	if (err_ret)
 		*err_ret = 0;
 
-	ret = mmc_sdio_memcpy_fromio(func, func->tmpbuf, addr, 4);
+	ret = lk_mmc_sdio_memcpy_fromio(func, func->tmpbuf, addr, 4);
 	if (ret) {
 		if (err_ret)
 			*err_ret = ret;
@@ -2051,18 +2051,18 @@ u32 mmc_sdio_readl(struct sdio_func *func, unsigned int addr, int *err_ret)
 	return tmp;
 }
 
-void mmc_sdio_writel(struct sdio_func *func, u32 b, unsigned int addr, int *err_ret)
+void lk_mmc_sdio_writel(struct sdio_func *func, u32 b, unsigned int addr, int *err_ret)
 {
     int ret;
 
     memcpy(&func->tmpbuf[0], &b, sizeof(u32));
 
-    ret = mmc_sdio_memcpy_toio(func, addr, func->tmpbuf, 4);
+    ret = lk_mmc_sdio_memcpy_toio(func, addr, func->tmpbuf, 4);
     if (err_ret)
         *err_ret = ret;
 }
 
-unsigned char mmc_sdio_f0_readb(struct sdio_func *func, unsigned int addr,
+unsigned char lk_mmc_sdio_f0_readb(struct sdio_func *func, unsigned int addr,
 	int *err_ret)
 {
 	int ret;
@@ -2073,7 +2073,7 @@ unsigned char mmc_sdio_f0_readb(struct sdio_func *func, unsigned int addr,
 	if (err_ret)
 		*err_ret = 0;
 
-	ret = mmc_io_rw_direct(func->card, 0, 0, addr, 0, &val);
+	ret = lk_mmc_io_rw_direct(func->card, 0, 0, addr, 0, &val);
 	if (ret) {
 		if (err_ret)
 			*err_ret = ret;
@@ -2083,7 +2083,7 @@ unsigned char mmc_sdio_f0_readb(struct sdio_func *func, unsigned int addr,
 	return val;
 }
 #if 0
-void mmc_sdio_f0_writeb(struct sdio_func *func, unsigned char b, unsigned int addr,
+void lk_mmc_sdio_f0_writeb(struct sdio_func *func, unsigned char b, unsigned int addr,
 	int *err_ret)
 {
 	int ret;
@@ -2096,13 +2096,13 @@ void mmc_sdio_f0_writeb(struct sdio_func *func, unsigned char b, unsigned int ad
 		return;
 	}
 
-	ret = mmc_io_rw_direct(func->card, 1, 0, addr, b, NULL);
+	ret = lk_mmc_io_rw_direct(func->card, 1, 0, addr, b, NULL);
 	if (err_ret)
 		*err_ret = ret;
 }
 #endif
 
-int mmc_sdio_enable_func(struct sdio_func *func)
+int lk_mmc_sdio_enable_func(struct sdio_func *func)
 {
 	int ret;
 	unsigned char reg;
@@ -2113,18 +2113,18 @@ int mmc_sdio_enable_func(struct sdio_func *func)
 
 	printf("SDIO: Enabling device ...\n");
 
-	ret = mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IOEx, 0, &reg);
+	ret = lk_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IOEx, 0, &reg);
 	if (ret)
 		goto err;
 
 	reg |= 1 << func->num;
 
-	ret = mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IOEx, reg, NULL);
+	ret = lk_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IOEx, reg, NULL);
 	if (ret)
 		goto err;
 
 	while (1) {
-		ret = mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IORx, 0, &reg);
+		ret = lk_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IORx, 0, &reg);
 		if (ret)
 			goto err;
 		if (reg & (1 << func->num))
@@ -2140,7 +2140,7 @@ err:
 	return ret;
 }
 
-int mmc_sdio_set_block_size(struct sdio_func *func, unsigned blksz)
+int lk_mmc_sdio_set_block_size(struct sdio_func *func, unsigned blksz)
 {
 	int ret;
 
@@ -2152,12 +2152,12 @@ int mmc_sdio_set_block_size(struct sdio_func *func, unsigned blksz)
 		blksz = min(blksz, 512u);
 	}
 
-	ret = mmc_io_rw_direct(func->card, 1, 0,
+	ret = lk_mmc_io_rw_direct(func->card, 1, 0,
 		SDIO_FBR_BASE(func->num) + SDIO_FBR_BLKSIZE,
 		blksz & 0xff, NULL);
 	if (ret)
 		return ret;
-	ret = mmc_io_rw_direct(func->card, 1, 0,
+	ret = lk_mmc_io_rw_direct(func->card, 1, 0,
 		SDIO_FBR_BASE(func->num) + SDIO_FBR_BLKSIZE + 1,
 		(blksz >> 8) & 0xff, NULL);
 	if (ret)
@@ -2166,7 +2166,7 @@ int mmc_sdio_set_block_size(struct sdio_func *func, unsigned blksz)
 	return 0;
 }
 
-int mmc_sdio_disable_func(struct sdio_func *func)
+int lk_mmc_sdio_disable_func(struct sdio_func *func)
 {
 	int ret;
 	unsigned char reg;
@@ -2176,13 +2176,13 @@ int mmc_sdio_disable_func(struct sdio_func *func)
 
 	printf("SDIO: Disabling device...\n");
 
-	ret = mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IOEx, 0, &reg);
+	ret = lk_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IOEx, 0, &reg);
 	if (ret)
 		goto err;
 
 	reg &= ~(1 << func->num);
 
-	ret = mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IOEx, reg, NULL);
+	ret = lk_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IOEx, reg, NULL);
 	if (ret)
 		goto err;
 
@@ -2195,7 +2195,7 @@ err:
 	return MMC_ERR_FAILED;
 }
 
-static int mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
+static int lk_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
 {
     int ret;
     struct sdio_func_tuple *this, **prev;
@@ -2214,7 +2214,7 @@ static int mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
         else
             fn = 0;
 
-        ret = mmc_io_rw_direct(card, 0, 0,
+        ret = lk_mmc_io_rw_direct(card, 0, 0,
             SDIO_FBR_BASE(fn) + SDIO_FBR_CIS + i, 0, &x);
         if (ret)
             return ret;
@@ -2231,7 +2231,7 @@ static int mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
     do {
         unsigned char tpl_code, tpl_link;
 
-        ret = mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_code);
+        ret = lk_mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_code);
         if (ret)
             break;
 
@@ -2239,7 +2239,7 @@ static int mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
         if (tpl_code == 0xff)
             break;
 
-        ret = mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_link);
+        ret = lk_mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_link);
         if (ret)
             break;
 
@@ -2248,7 +2248,7 @@ static int mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
             return -__LINE__;
 
         for (i = 0; i < tpl_link; i++) {
-            ret = mmc_io_rw_direct(card, 0, 0,
+            ret = lk_mmc_io_rw_direct(card, 0, 0,
                 ptr + i, 0, &this->data[i]);
             if (ret)
                 break;
@@ -2295,12 +2295,12 @@ static int mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *func)
     return ret;
 }
 
-int mmc_sdio_read_common_cis(struct mmc_card *card)
+int lk_mmc_sdio_read_common_cis(struct mmc_card *card)
 {
-	return mmc_sdio_read_cis(card, NULL);
+	return lk_mmc_sdio_read_cis(card, NULL);
 }
 
-void mmc_sdio_free_common_cis(struct mmc_card *card)
+void lk_mmc_sdio_free_common_cis(struct mmc_card *card)
 {
     struct sdio_func_tuple *tuple, *victim;
 
@@ -2315,11 +2315,11 @@ void mmc_sdio_free_common_cis(struct mmc_card *card)
     card->tuples = NULL;
 }
 
-int mmc_sdio_read_func_cis(struct sdio_func *func)
+int lk_mmc_sdio_read_func_cis(struct sdio_func *func)
 {
     int ret;
 
-    ret = mmc_sdio_read_cis(func->card, func);
+    ret = lk_mmc_sdio_read_cis(func->card, func);
     if (ret)
         return ret;
 
@@ -2335,7 +2335,7 @@ int mmc_sdio_read_func_cis(struct sdio_func *func)
     return 0;
 }
 
-void mmc_sdio_free_func_cis(struct sdio_func *func)
+void lk_mmc_sdio_free_func_cis(struct sdio_func *func)
 {
     struct sdio_func_tuple *tuple, *victim;
 
@@ -2351,12 +2351,12 @@ void mmc_sdio_free_func_cis(struct sdio_func *func)
 }
 
 
-int mmc_sdio_read_fbr(struct sdio_func *func)
+int lk_mmc_sdio_read_fbr(struct sdio_func *func)
 {
 	int ret;
 	unsigned char data;
 
-	ret = mmc_io_rw_direct(func->card, 0, 0,
+	ret = lk_mmc_io_rw_direct(func->card, 0, 0,
 		SDIO_FBR_BASE(func->num) + SDIO_FBR_STD_IF, 0, &data);
 	if (ret)
 		goto out;
@@ -2364,7 +2364,7 @@ int mmc_sdio_read_fbr(struct sdio_func *func)
 	data &= 0x0f;
 
 	if (data == 0x0f) {
-		ret = mmc_io_rw_direct(func->card, 0, 0,
+		ret = lk_mmc_io_rw_direct(func->card, 0, 0,
 			SDIO_FBR_BASE(func->num) + SDIO_FBR_STD_IF_EXT, 0, &data);
 		if (ret)
 			goto out;
@@ -2376,7 +2376,7 @@ out:
 	return ret;
 }
 
-int mmc_sdio_init_func(struct mmc_card *card, unsigned int fn)
+int lk_mmc_sdio_init_func(struct mmc_card *card, unsigned int fn)
 {
 	int ret;
 	struct sdio_func *func;
@@ -2390,11 +2390,11 @@ int mmc_sdio_init_func(struct mmc_card *card, unsigned int fn)
     func->card = card;
 	func->num  = fn;
 
-	ret = mmc_sdio_read_fbr(func);
+	ret = lk_mmc_sdio_read_fbr(func);
 	if (ret)
 		goto fail;
 
-	ret = mmc_sdio_read_func_cis(func);
+	ret = lk_mmc_sdio_read_func_cis(func);
 	if (ret)
 		goto fail;
 
@@ -2407,7 +2407,7 @@ fail:
 	return ret;
 }
 
-int mmc_sdio_read_cccr(struct mmc_card *card)
+int lk_mmc_sdio_read_cccr(struct mmc_card *card)
 {
     int ret;
     int cccr_vsn;
@@ -2415,7 +2415,7 @@ int mmc_sdio_read_cccr(struct mmc_card *card)
 
     memset(&card->cccr, 0, sizeof(struct sdio_cccr));
 
-    ret = mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CCCR, 0, &data);
+    ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CCCR, 0, &data);
     if (ret)
         goto out;
 
@@ -2428,7 +2428,7 @@ int mmc_sdio_read_cccr(struct mmc_card *card)
 
     card->cccr.sdio_vsn = (data & 0xf0) >> 4;
 
-    ret = mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CAPS, 0, &data);
+    ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CAPS, 0, &data);
     if (ret)
         goto out;
 
@@ -2442,7 +2442,7 @@ int mmc_sdio_read_cccr(struct mmc_card *card)
         card->cccr.intr_multi_block = 1;
 
     if (cccr_vsn >= SDIO_CCCR_REV_1_10) {
-        ret = mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_POWER, 0, &data);
+        ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_POWER, 0, &data);
         if (ret)
             goto out;
 
@@ -2451,7 +2451,7 @@ int mmc_sdio_read_cccr(struct mmc_card *card)
     }
 
     if (cccr_vsn >= SDIO_CCCR_REV_1_20) {
-        ret = mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_SPEED, 0, &data);
+        ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_SPEED, 0, &data);
         if (ret)
             goto out;
 
@@ -2463,13 +2463,13 @@ out:
     return ret;
 }
 
-int mmc_sdio_proc_pending_irqs(struct mmc_card *card)
+int lk_mmc_sdio_proc_pending_irqs(struct mmc_card *card)
 {
     int id = card->host->id;
     int i, ret, count;
     unsigned char pending;
 
-    ret = mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_INTx, 0, &pending);
+    ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_INTx, 0, &pending);
     if (ret) {
         printf("[SD%d] error %d reading SDIO_CCCR_INTx\n", id, ret);
         return ret;
@@ -2498,7 +2498,7 @@ int mmc_sdio_proc_pending_irqs(struct mmc_card *card)
     return ret;
 }
 
-static int mmc_sdio_card_irq_get(struct mmc_card *card)
+static int lk_mmc_sdio_card_irq_get(struct mmc_card *card)
 {
     struct mmc_host *host = card->host;
 
@@ -2507,7 +2507,7 @@ static int mmc_sdio_card_irq_get(struct mmc_card *card)
     return 0;
 }
 
-static int mmc_sdio_card_irq_put(struct mmc_card *card)
+static int lk_mmc_sdio_card_irq_put(struct mmc_card *card)
 {
     struct mmc_host *host = card->host;
 
@@ -2516,14 +2516,14 @@ static int mmc_sdio_card_irq_put(struct mmc_card *card)
     return 0;
 }
 
-int mmc_sdio_register_irq(struct mmc_card *card, hw_irq_handler_t handler)
+int lk_mmc_sdio_register_irq(struct mmc_card *card, hw_irq_handler_t handler)
 {
     msdc_register_hwirq(card->host, handler);
 
     return 0;
 }
 
-int mmc_sdio_claim_irq(struct sdio_func *func, sdio_irq_handler_t *handler)
+int lk_mmc_sdio_claim_irq(struct sdio_func *func, sdio_irq_handler_t *handler)
 {
 	int ret;
 	unsigned char reg;
@@ -2538,7 +2538,7 @@ int mmc_sdio_claim_irq(struct sdio_func *func, sdio_irq_handler_t *handler)
 		return MMC_ERR_FAILED;
 	}
 
-	ret = mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IENx, 0, &reg);
+	ret = lk_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IENx, 0, &reg);
 	if (ret)
 		return ret;
 
@@ -2546,19 +2546,19 @@ int mmc_sdio_claim_irq(struct sdio_func *func, sdio_irq_handler_t *handler)
 
 	reg |= 1; /* Master interrupt enable */
 
-	ret = mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IENx, reg, NULL);
+	ret = lk_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IENx, reg, NULL);
 	if (ret)
 		return ret;
 
 	func->irq_handler = handler;
-	ret = mmc_sdio_card_irq_get(func->card);	
+	ret = lk_mmc_sdio_card_irq_get(func->card);	
 	if (ret)
 		func->irq_handler = NULL;
 
 	return ret;
 }
 
-int mmc_sdio_release_irq(struct sdio_func *func)
+int lk_mmc_sdio_release_irq(struct sdio_func *func)
 {
 	int ret;
 	unsigned char reg;
@@ -2570,9 +2570,9 @@ int mmc_sdio_release_irq(struct sdio_func *func)
 
 	if (func->irq_handler) {
 		func->irq_handler = NULL;
-		mmc_sdio_card_irq_put(func->card);
+		lk_mmc_sdio_card_irq_put(func->card);
     }
-	ret = mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IENx, 0, &reg);
+	ret = lk_mmc_io_rw_direct(func->card, 0, 0, SDIO_CCCR_IENx, 0, &reg);
 	if (ret)
 		return ret;
 
@@ -2582,14 +2582,14 @@ int mmc_sdio_release_irq(struct sdio_func *func)
 	if (!(reg & 0xFE))
 		reg = 0;
 
-	ret = mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IENx, reg, NULL);
+	ret = lk_mmc_io_rw_direct(func->card, 1, 0, SDIO_CCCR_IENx, reg, NULL);
 	if (ret)
 		return ret;
 
 	return 0;
 }
 
-int mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable)
+int lk_mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable)
 {
     int ret;
     u8 ctrl;
@@ -2600,7 +2600,7 @@ int mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable)
     if (!card->cccr.intr_multi_block)
         return -1;
 
-    ret = mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CAPS, 0, &ctrl);
+    ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_CAPS, 0, &ctrl);
     if (ret)
         return ret;
 
@@ -2610,7 +2610,7 @@ int mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable)
         ctrl &= ~SDIO_CCCR_CAP_E4MI;
     }
 
-    ret = mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_CAPS, ctrl, NULL);
+    ret = lk_mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_CAPS, ctrl, NULL);
     if (ret)
         return ret;
 
@@ -2619,7 +2619,7 @@ int mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable)
     return 0;
 }
 
-int mmc_sdio_enable_wide(struct mmc_card *card)
+int lk_mmc_sdio_enable_wide(struct mmc_card *card)
 {
 	int ret;
 	u8 ctrl;
@@ -2630,13 +2630,13 @@ int mmc_sdio_enable_wide(struct mmc_card *card)
 	if (card->cccr.low_speed && !card->cccr.wide_bus)
 		return 0;
 
-	ret = mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_IF, 0, &ctrl);
+	ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_IF, 0, &ctrl);
 	if (ret)
 		return ret;
 
 	ctrl |= SDIO_BUS_WIDTH_4BIT;
 
-	ret = mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_IF, ctrl, NULL);
+	ret = lk_mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_IF, ctrl, NULL);
 	if (ret)
 		return ret;
 
@@ -2648,7 +2648,7 @@ int mmc_sdio_enable_wide(struct mmc_card *card)
 /*
  * Test if the card supports high-speed mode and, if so, switch to it.
  */
-static int mmc_sdio_enable_hs(struct mmc_card *card)
+static int lk_mmc_sdio_enable_hs(struct mmc_card *card)
 {
 	int ret;
 	u8 speed;
@@ -2659,13 +2659,13 @@ static int mmc_sdio_enable_hs(struct mmc_card *card)
 	if (!card->cccr.high_speed)
 		return 0;
 
-	ret = mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_SPEED, 0, &speed);
+	ret = lk_mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_SPEED, 0, &speed);
 	if (ret)
 		return ret;
 
 	speed |= SDIO_SPEED_EHS;
 
-	ret = mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_SPEED, speed, NULL);
+	ret = lk_mmc_io_rw_direct(card, 1, 0, SDIO_CCCR_SPEED, speed, NULL);
 	if (ret)
 		return ret;
 
@@ -3885,21 +3885,21 @@ int mmc_init_sdio_card(struct mmc_host *host, struct mmc_card *card, u32 ocr)
     }
 
     /* read the common registers */
-    err = mmc_sdio_read_cccr(card);
+    err = lk_mmc_sdio_read_cccr(card);
     if (err != MMC_ERR_NONE) {
         printf("[SD%d] Fail in reading the common register\n", id);
         goto out;        
     }
 
     /* read the common CIS tuples */
-    err = mmc_sdio_read_common_cis(card);
+    err = lk_mmc_sdio_read_common_cis(card);
     if (err != MMC_ERR_NONE) {
         printf("[SD%d] Fail in reading the common CIS\n", id);
         goto out;        
     }
 
     /* switch to high speed mode */
-    err = mmc_sdio_enable_hs(card);
+    err = lk_mmc_sdio_enable_hs(card);
     if (err != MMC_ERR_NONE) {
         printf("[SD%d] Fail in enable SDIO HS\n", id);
         goto out;        
@@ -3921,11 +3921,11 @@ int mmc_init_sdio_card(struct mmc_host *host, struct mmc_card *card, u32 ocr)
 	}
 
     /* switch to wider bus (if supported) */
-    err = mmc_sdio_enable_wide(card);
+    err = lk_mmc_sdio_enable_wide(card);
 
     /* initialize (but don't add) all present function */
     for (i = 0;i < (int)card->sdio_funcs;i++) {
-        err = mmc_sdio_init_func(card, i + 1);
+        err = lk_mmc_sdio_init_func(card, i + 1);
         if (err)
             goto out;
     }

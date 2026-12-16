@@ -53,7 +53,7 @@
 /*--------------------------------------------------------------------------*/
 #define MSDC_FIFO_SZ            (128)
 #define MSDC_FIFO_THD           (128)
-#define MSDC_MAX_NUM            (1)
+#define MSDC_MAX_NUM            (2)
 
 #define MSDC_MS                 (0)
 #define MSDC_SDMMC              (1)

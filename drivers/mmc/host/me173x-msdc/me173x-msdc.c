@@ -58,6 +58,8 @@ unsigned long me173x_io_base_va;
 
 static struct me173x_msdc_dev *me173x_dev_single;
 
+int me173x_msdc1_irq = -1; /* virq of MSDC1 (SDIO), used by LK IRQ handler */
+
 void arch_clean_invalidate_cache_range(void *buf, unsigned long len)
 {
 	__cpuc_flush_dcache_area(buf, len);
@@ -315,6 +317,8 @@ struct me173x_msdc_dev {
 	u8 *bounce;
 	dma_addr_t bounce_phys;
 	struct mutex lock;	/* serialises host + bounce buffer access */
+	bool is_sdio;		/* MSDC1 SDIO instance (MT6628 combo) */
+	int host_id;		/* LK host index: 0=eMMC, 1=SDIO */
 };
 
 static blk_status_t me173x_msdc_queue_rq(struct blk_mq_hw_ctx *hctx,
@@ -418,6 +422,142 @@ static int me173x_msdc_dump_one_dev(struct device *d, void *data)
 	pr_err("me173x-msdc:   %s devt=%d:%d\n",
 	       dev_name(d), MAJOR(d->devt), MINOR(d->devt));
 	(*count)++;
+	return 0;
+}
+
+/* ---- MT6589 GPIO register pokes for the combo chip (Phase 1 SDIO) ---- */
+static void __iomem *me173x_gpio0_base;
+static void __iomem *me173x_gpio1_base;
+
+static void __iomem *me173x_gpio_base_for_pin(int pin)
+{
+	if (pin >= 114 && pin <= 169)
+		return me173x_gpio1_base;
+	return me173x_gpio0_base;
+}
+
+static void me173x_gpio_set_mode(int pin, int mode)
+{
+	void __iomem *reg = me173x_gpio_base_for_pin(pin) + 0xC00 + (pin / 16) * 16;
+	int bit = (pin % 16) * 2;
+	u32 v = readl(reg);
+
+	v &= ~(3u << bit);
+	v |= (u32)mode << bit;
+	writel(v, reg);
+}
+
+static void me173x_gpio_set_dir_out(int pin)
+{
+	void __iomem *base = me173x_gpio_base_for_pin(pin);
+	int pos = pin / 32;
+	int bit = pin % 32;
+
+	writel(1u << bit, base + pos * 16 + 4); /* DIR set */
+}
+
+static void me173x_gpio_set_out(int pin, int val)
+{
+	void __iomem *base = me173x_gpio_base_for_pin(pin);
+	int pos = pin / 32;
+	int bit = pin % 32;
+
+	writel(1u << bit, base + 0x800 + pos * 16 + (val ? 4 : 8)); /* DOUT set/rst */
+}
+
+static void me173x_gpio_pull_disable(int pin)
+{
+	void __iomem *base = me173x_gpio_base_for_pin(pin);
+	int pos = pin / 32;
+	int bit = pin % 32;
+
+	writel(1u << bit, base + 0x200 + pos * 16 + 8); /* PULLEN rst */
+}
+
+static int me173x_combo_pins_setup(struct device *dev)
+{
+	int pin;
+
+	me173x_gpio0_base = ioremap(0x10005000, 0x1000);
+	me173x_gpio1_base = ioremap(0x1020c000, 0x1000);
+	if (!me173x_gpio0_base || !me173x_gpio1_base) {
+		dev_err(dev, "combo gpio ioremap failed\n");
+		return -ENOMEM;
+	}
+
+	/* MSDC1/MSDC2 pin blocks to alternate function 1 (GPIO160..171). */
+	for (pin = 160; pin <= 171; pin++)
+		me173x_gpio_set_mode(pin, 1);
+
+	/* Combo PMU_EN (GPIO176) and RST (GPIO225): GPIO out, driven low. */
+	me173x_gpio_set_mode(176, 0);
+	me173x_gpio_pull_disable(176);
+	me173x_gpio_set_dir_out(176);
+	me173x_gpio_set_out(176, 0);
+	me173x_gpio_set_mode(225, 0);
+	me173x_gpio_pull_disable(225);
+	me173x_gpio_set_dir_out(225);
+	me173x_gpio_set_out(225, 0);
+	return 0;
+}
+
+static void me173x_combo_power_on(void)
+{
+	/*
+	 * MT6628 power sequence (mtk_wcn_cmb_hw.c): the LDO rail is
+	 * always on on this board (no LDO_EN pin in the asus89 DCT),
+	 * then PMU low + RST low (already driven by pin setup), PMU
+	 * high, RST high, with the DFT stable times.
+	 */
+	msleep(100); /* DFT_LDO_STABLE_TIME */
+	msleep(10); /* DFT_OFF_STABLE_TIME */
+	me173x_gpio_set_out(176, 1); /* PMU high */
+	msleep(30); /* DFT_RST_STABLE_TIME */
+	me173x_gpio_set_out(225, 1); /* RST high */
+	msleep(30); /* DFT_ON_STABLE_TIME */
+	msleep(100); /* ROM settle before SDIO enumeration */
+}
+
+static int me173x_msdc_init_work_sdio(void *data)
+{
+	struct me173x_msdc_dev *dev = data;
+	struct platform_device *pdev = dev->pdev;
+	struct mmc_host *host;
+	struct mmc_card *card;
+	int err, i;
+
+	host = mmc_get_host(1);
+	card = lk_mmc_get_card(1);
+	if (!host || !card) {
+		dev_err(&pdev->dev, "LK SDIO host/card not available\n");
+		return -ENODEV;
+	}
+	dev->host = host;
+
+	me173x_combo_power_on();
+
+	err = mmc_init_host(host, 1);
+	if (err) {
+		dev_err(&pdev->dev, "mmc_init_host(1) failed %d\n", err);
+		return err;
+	}
+
+	err = mmc_init_card(host, card);
+	if (err) {
+		dev_err(&pdev->dev, "mmc_init_card(1) failed %d\n", err);
+		return err;
+	}
+
+	pr_info("me173x-msdc-sdio: card present type=0x%x sdio_funcs=%u\n",
+		card->type, card->sdio_funcs);
+	for (i = 0; i < SDIO_MAX_FUNCS; i++) {
+		struct sdio_func *f = card->io_func[i];
+
+		if (f)
+			pr_info("me173x-msdc-sdio: func %u vendor=0x%04x device=0x%04x class=0x%x\n",
+				f->num, f->vendor, f->device, f->class);
+	}
+	dev->disk_registered = true;
 	return 0;
 }
 
@@ -595,23 +735,37 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 	if (!dev)
 		return -ENOMEM;
 	dev->pdev = pdev;
-	me173x_dev_single = dev;
+	dev->is_sdio = of_device_is_compatible(pdev->dev.of_node,
+					       "asus,me173x-msdc-sdio");
+	dev->host_id = dev->is_sdio ? 1 : 0;
+	if (!dev->is_sdio)
+		me173x_dev_single = dev;
 	mutex_init(&dev->lock);
 
-	/* MSDC0 clock gate lives in PERI_PDN0 (clear bit 13 to ungate). */
+	/* MSDC clock gate lives in PERI_PDN0_CLR (write bit to ungate):
+	 * MSDC0 bit 13, MSDC1 bit 14.
+	 */
 	peri = ioremap(0x10003000, 0x1000);
 	if (peri) {
-		writel(BIT(13), peri + 0x10);
+		writel(BIT(dev->is_sdio ? 14 : 13), peri + 0x10);
 		iounmap(peri);
+	}
+
+	if (dev->is_sdio) {
+		err = me173x_combo_pins_setup(&pdev->dev);
+		if (err)
+			return err;
 	}
 
 	/* LK code accesses the 0x10000000 I/O window by absolute address;
 	 * map it once and point IO_PHYS-based macros at the VA.
 	 */
-	me173x_io_base_va = (unsigned long)ioremap(0x10000000, 0x100000);
 	if (!me173x_io_base_va) {
-		dev_err(&pdev->dev, "ioremap of I/O window failed\n");
-		return -ENOMEM;
+		me173x_io_base_va = (unsigned long)ioremap(0x10000000, 0x100000);
+		if (!me173x_io_base_va) {
+			dev_err(&pdev->dev, "ioremap of I/O window failed\n");
+			return -ENOMEM;
+		}
 	}
 
 	platform_set_drvdata(pdev, dev);
@@ -629,6 +783,8 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 			dev_err(&pdev->dev, "no MSDC IRQ in DT\n");
 			return irq;
 		}
+		if (dev->is_sdio)
+			me173x_msdc1_irq = irq;
 		err = devm_request_irq(&pdev->dev, irq, me173x_msdc_irq,
 				       IRQF_TRIGGER_LOW, "me173x-msdc", dev);
 		if (err) {
@@ -637,7 +793,9 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 		}
 	}
 
-	thread = kthread_run(me173x_msdc_init_work, dev, "me173x-msdc-init");
+	thread = kthread_run(dev->is_sdio ? me173x_msdc_init_work_sdio :
+					 me173x_msdc_init_work,
+			     dev, "me173x-msdc-init");
 	if (IS_ERR(thread)) {
 		dev_err(&pdev->dev, "init kthread failed\n");
 		return PTR_ERR(thread);
@@ -649,7 +807,7 @@ static int me173x_msdc_probe(struct platform_device *pdev)
 	 * init thread's stack into the kernel log (visible via the USB
 	 * logger without any userspace).
 	 */
-	{
+	if (!dev->is_sdio) {
 		struct task_struct *wd;
 
 		wd = kthread_run(me173x_msdc_watchdog, dev, "me173x-msdc-wd");
@@ -672,6 +830,7 @@ static void me173x_msdc_remove(struct platform_device *pdev)
 
 static const struct of_device_id me173x_msdc_of_match[] = {
 	{ .compatible = "asus,me173x-msdc" },
+	{ .compatible = "asus,me173x-msdc-sdio" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, me173x_msdc_of_match);

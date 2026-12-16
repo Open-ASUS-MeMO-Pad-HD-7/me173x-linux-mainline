@@ -13,6 +13,46 @@ extern "C" {
 
 #define SDIO_MAX_FUNCS                  (7)
 
+/* SDIO register/response constants (values per SDIO specification, as
+ * in mainline <linux/mmc/sdio.h>) needed by the FEATURE_MMC_SDIO
+ * sections of mmc_core.c; this LK port shipped without them.
+ */
+#define SDIO_CCCR_CCCR		0x00
+#define SDIO_CCCR_REV_1_00	0
+#define SDIO_CCCR_REV_1_10	1
+#define SDIO_CCCR_REV_1_20	2
+#define SDIO_SDIO_REV_1_00	0
+#define SDIO_CCCR_IOEx		0x02
+#define SDIO_CCCR_IORx		0x03
+#define SDIO_CCCR_IENx		0x04
+#define SDIO_CCCR_INTx		0x05
+#define SDIO_CCCR_ABORT		0x06
+#define SDIO_CCCR_IF		0x07
+#define SDIO_BUS_WIDTH_4BIT	0x02
+#define SDIO_CCCR_CAPS		0x08
+#define SDIO_CCCR_CAP_SMB	0x02
+#define SDIO_CCCR_CAP_S4MI	0x10
+#define SDIO_CCCR_CAP_E4MI	0x20
+#define SDIO_CCCR_CAP_LSC	0x40
+#define SDIO_CCCR_CAP_4BLS	0x80
+#define SDIO_CCCR_BLKSIZE	0x10
+#define SDIO_CCCR_POWER		0x12
+#define SDIO_POWER_SMPC		0x01
+#define SDIO_CCCR_SPEED		0x13
+#define SDIO_SPEED_SHS		0x01
+#define SDIO_SPEED_SDR25	(1 << 1)
+#define SDIO_SPEED_EHS		SDIO_SPEED_SDR25
+#define SDIO_FBR_BASE(f)	((f) * 0x100)
+#define SDIO_FBR_STD_IF		0x00
+#define SDIO_FBR_STD_IF_EXT	0x01
+#define SDIO_FBR_CIS		0x09
+#define SDIO_FBR_BLKSIZE	0x10
+#define R5_COM_CRC_ERROR	(1 << 15)
+#define R5_ILLEGAL_COMMAND	(1 << 14)
+#define R5_ERROR		(1 << 11)
+#define R5_FUNCTION_NUMBER	(1 << 9)
+#define R5_OUT_OF_RANGE		(1 << 8)
+
 #define SD_CMD_BIT                      (1 << 7)
 #define SD_CMD_APP_BIT                  (1 << 8)
 #define SD_CMD_AUTO_BIT                 (1 << 9)
@@ -827,6 +867,11 @@ extern void mmc_hard_reset(void);
 extern struct mmc_host *mmc_get_host(int id);
 extern struct mmc_card *lk_mmc_get_card(int id);
 extern int mmc_init_host(struct mmc_host *host, int id);
+extern int msdc_iorw(struct mmc_card *card, int write, unsigned fn,
+		     unsigned addr, int incr_addr, u8 *buf, unsigned blocks,
+		     unsigned blksz);
+extern void msdc_register_hwirq(struct mmc_host *host,
+				hw_irq_handler_t handler);
 extern int mmc_init_card(struct mmc_host *host, struct mmc_card *card);
 extern int mmc_set_blk_length(struct mmc_host *host, u32 blklen);
 extern int lk_mmc_set_bus_width(struct mmc_host *host, struct mmc_card *card, int width);
@@ -847,12 +892,12 @@ extern int mmc_erase_start(struct mmc_card *card, u64 addr);
 extern int mmc_erase_end(struct mmc_card *card, u64 addr);
 extern int lk_mmc_erase(struct mmc_card *card, u32 arg);
 extern int mmc_do_erase(int dev_num,u64 start_addr,u64 len);
-extern int mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,	
+extern int lk_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,	
     unsigned addr, u8 in, u8* out);
-extern int mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
+extern int lk_mmc_io_rw_extended(struct mmc_card *card, int write, unsigned fn,
 	unsigned addr, int incr_addr, u8 *buf, unsigned blocks, unsigned blksz);
-extern int mmc_sdio_proc_pending_irqs(struct mmc_card *card);
-extern int mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable);
+extern int lk_mmc_sdio_proc_pending_irqs(struct mmc_card *card);
+extern int lk_mmc_sdio_enable_irq_gap(struct mmc_card *card, int enable);
 extern int mmc_legacy_init(int verbose);
 #ifdef __cplusplus
 }

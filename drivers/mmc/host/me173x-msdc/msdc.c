@@ -100,7 +100,8 @@ static msdc_priv_t msdc_priv[MSDC_MAX_NUM];
 static gpd_t msdc_gpd_pool[MSDC_MAX_NUM][MAX_GPD_POOL_SZ] __attribute__ ((aligned(32)));
 static bd_t  msdc_bd_pool[MSDC_MAX_NUM][MAX_BD_POOL_SZ] __attribute__ ((aligned(32)));
 static event_t msdc_int_event;
-static volatile u32 g_int_status = 0; /* ME173X kernel port: set by IRQ handler, read by waiter */
+static volatile u32 g_int_status[MSDC_MAX_NUM]; /* ME173X kernel port: per-host IRQ latch (set by IRQ handler, read by waiter) */
+extern int me173x_msdc1_irq; /* glue: virq of MSDC1 (SDIO), -1 if unused */
 void msdc_dump_card_status(u32 card_status)
 {
 #if MSDC_DEBUG
@@ -871,9 +872,9 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
         /* ME173X kernel port: the registered IRQ handler may have
          * consumed and cleared the INT bits already; check its
          * latched status too or completions get lost. */
-        if (g_int_status & intrs) {
-            sts = g_int_status & intrs;
-            g_int_status &= ~intrs;
+        if (g_int_status[host->id] & intrs) {
+            sts = g_int_status[host->id] & intrs;
+            g_int_status[host->id] &= ~intrs;
             break;
         }
         if (++poll > 1000000) {
@@ -893,7 +894,8 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
 void lk_msdc_irq_handler(unsigned int irq)
 {
 	u32 intrs,sts;
-	struct mmc_host *host = mmc_get_host(0); /* ME173X kernel port: single host; Linux virq != hwirq */
+	int hid = (me173x_msdc1_irq >= 0 && (int)irq == me173x_msdc1_irq) ? 1 : 0;
+	struct mmc_host *host = mmc_get_host(hid); /* ME173X kernel port: pick host by virq */
 	u32 base = host->base;
 	
 	mt_irq_ack(irq);
@@ -901,8 +903,8 @@ void lk_msdc_irq_handler(unsigned int irq)
 	msdc_intr_mask(host,intrs);
 	MSG(INT, "[lk_msdc_irq_handler]irq %x enable:%x %x\n",irq,intrs,MSDC_READ32(MSDC_INT));
 	if((sts = MSDC_READ32(MSDC_INT))& intrs){	
-		g_int_status |= sts; /* accumulate: waiter may not have consumed previous bits yet */
-		MSG(INT, "[lk_msdc_irq_handler]send event,%x\n",g_int_status);
+		g_int_status[host->id] |= sts; /* accumulate: waiter may not have consumed previous bits yet */
+		MSG(INT, "[lk_msdc_irq_handler]send event,%x\n",g_int_status[host->id]);
 		MSDC_WRITE32(MSDC_INT, sts);
 		event_signal(&msdc_int_event,0);
 	}
@@ -956,6 +958,62 @@ void msdc_intr_sdio_gap(struct mmc_host *host, int enable)
     } else {
         MSDC_CLR_BIT32(SDC_CFG, SDC_CFG_INTATGAP);
     }
+}
+
+int msdc_pio_read(struct mmc_host *host, u32 *ptr, u32 size);
+int msdc_pio_write(struct mmc_host *host, u32 *ptr, u32 size);
+
+int msdc_iorw(struct mmc_card *card, int write, unsigned fn, unsigned addr,
+              int incr_addr, u8 *buf, unsigned blocks, unsigned blksz)
+{
+    struct mmc_host *host = card->host;
+    u32 base = host->base;
+    struct mmc_command cmd;
+    unsigned total = blocks * blksz;
+    int block_mode = !(blocks == 1 && blksz < 512);
+    int err;
+
+    MSDC_CLR_FIFO();
+    msdc_set_blknum(host, blocks);
+    msdc_set_blklen(host, blksz);
+    msdc_set_timeout(host, 100000000, 0);
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.opcode = SD_IO_RW_EXTENDED;
+    cmd.rsptyp = RESP_R5;
+    cmd.arg = (write ? (1u << 31) : 0) | ((u32)fn << 28) |
+              (block_mode ? (1u << 27) : 0) |
+              (incr_addr ? (1u << 26) : 0) | (addr & 0x1FFFF) |
+              (block_mode ? (blocks & 0x1FF) : ((blksz - 1) & 0x1FF));
+    cmd.retries = 0;
+    cmd.timeout = CMD_TIMEOUT;
+
+    err = msdc_cmd(host, &cmd);
+    if (err != MMC_ERR_NONE)
+        return err;
+
+    if (cmd.resp[0] & R5_ERROR)
+        return MMC_ERR_FAILED;
+    if (cmd.resp[0] & R5_FUNCTION_NUMBER)
+        return MMC_ERR_INVALID;
+    if (cmd.resp[0] & R5_OUT_OF_RANGE)
+        return MMC_ERR_INVALID;
+
+    if (write)
+        err = msdc_pio_write(host, (u32 *)buf, total);
+    else
+        err = msdc_pio_read(host, (u32 *)buf, total);
+    return err;
+}
+
+void msdc_register_hwirq(struct mmc_host *host, hw_irq_handler_t handler)
+{
+    /* MT6628 interrupts arrive via external EINT GPIOs, not the in-band
+     * SDIO IRQ; enumeration does not need this hook.  Real EINT wiring
+     * lands with the WiFi/BT functions.
+     */
+    (void)host;
+    (void)handler;
 }
 #endif
 
@@ -3339,10 +3397,11 @@ int msdc_init(struct mmc_host *host, int id)
     /* disable sdio interrupt by default. sdio interrupt enable upon request */
    // msdc_intr_unmask(host, 0x0001FF7B);
   	msdc_intr_mask(host,0xffffffff);
-	mt_irq_set_sens(MT_MSDC0_IRQ_ID, MT65xx_LEVEL_SENSITIVE);
-	mt_irq_set_polarity(MT_MSDC0_IRQ_ID, MT65xx_POLARITY_LOW);
-	event_init(&msdc_int_event,false,EVENT_FLAG_AUTOUNSIGNAL);
-	mt_irq_unmask(MT_MSDC0_IRQ_ID);
+	mt_irq_set_sens(MT_MSDC0_IRQ_ID + id, MT65xx_LEVEL_SENSITIVE);
+	mt_irq_set_polarity(MT_MSDC0_IRQ_ID + id, MT65xx_POLARITY_LOW);
+	if (id == 0)
+		event_init(&msdc_int_event,false,EVENT_FLAG_AUTOUNSIGNAL);
+	mt_irq_unmask(MT_MSDC0_IRQ_ID + id);
     msdc_set_timeout(host, 100000000, 0);
     msdc_card_detect(host, 1);
 

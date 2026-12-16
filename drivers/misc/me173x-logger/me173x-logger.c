@@ -222,6 +222,20 @@ static void me173x_tty_set_termios(struct tty_struct *tty,
 {
 }
 
+static int me173x_tty_tiocmget(struct tty_struct *tty)
+{
+	/* USB CDC: modem lines are virtual; report a connected cable
+	 * or agetty exits immediately waiting for carrier.
+	 */
+	return TIOCM_DTR | TIOCM_RTS | TIOCM_DSR | TIOCM_CD;
+}
+
+static int me173x_tty_tiocmset(struct tty_struct *tty, unsigned int set,
+			       unsigned int clear)
+{
+	return 0;
+}
+
 static void me173x_tty_hangup(struct tty_struct *tty)
 {
 	tty_port_hangup(&me173x_tty_port);
@@ -234,6 +248,8 @@ static const struct tty_operations me173x_tty_ops = {
 	.write_room = me173x_tty_write_room,
 	.chars_in_buffer = me173x_tty_chars_in_buffer,
 	.set_termios = me173x_tty_set_termios,
+	.tiocmget = me173x_tty_tiocmget,
+	.tiocmset = me173x_tty_tiocmset,
 	.hangup = me173x_tty_hangup,
 };
 

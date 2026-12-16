@@ -131,6 +131,7 @@ static int me173x_clk_probe(struct platform_device *pdev)
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
 		return -ENOMEM;
+	data->num = 1;
 	data->hws[0] = &clk->hw;
 
 	ret = of_clk_add_hw_provider(dev->of_node, of_clk_hw_onecell_get, data);

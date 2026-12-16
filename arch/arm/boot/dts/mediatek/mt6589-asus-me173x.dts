@@ -45,7 +45,7 @@
 		status = "okay";
 	};
 
-	mmc1: mmc@11240000 {
+	mmc1: sdio@11240000 {
 		compatible = "asus,me173x-msdc-sdio";
 		reg = <0 0x11240000 0 0x1000>;
 		interrupts = <GIC_SPI 40 IRQ_TYPE_LEVEL_LOW>;

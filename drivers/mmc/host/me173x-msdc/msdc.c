@@ -102,6 +102,40 @@ static bd_t  msdc_bd_pool[MSDC_MAX_NUM][MAX_BD_POOL_SZ] __attribute__ ((aligned(
 static event_t msdc_int_event;
 static volatile u32 g_int_status[MSDC_MAX_NUM]; /* per-host IRQ latch (set by IRQ handler, read by waiter) */
 extern int me173x_msdc1_irq; /* glue: virq of MSDC1 (SDIO), -1 if unused */
+
+/* Temporary SDIO pad diagnostics: count DIN transitions on GPIO
+ * pins 160..171 sampled inside the command wait loop for host 1.
+ * The CLK pad identifies itself by toggling during commands.
+ * Counters are read (and the code removed) from the glue driver.
+ */
+unsigned int me173x_din_trans[12];
+unsigned long me173x_din_high[12];
+unsigned long me173x_din_samples;
+static u32 me173x_din_prev;
+static int me173x_din_first = 1;
+static void __iomem *me173x_din_base;
+
+static void me173x_sample_din(void)
+{
+    u32 w;
+    int b;
+
+    if (!me173x_din_base)
+        me173x_din_base = (void __iomem *)me173x_msdc_ioremap(0x10005000);
+    w = MSDC_READ32((u32)(me173x_din_base + 0xA00 + 10 * 16));
+    if (me173x_din_first) {
+        me173x_din_prev = w;
+        me173x_din_first = 0;
+    }
+    for (b = 0; b < 12; b++) {
+        if ((w >> b) & 1)
+            me173x_din_high[b]++;
+        if (((w ^ me173x_din_prev) >> b) & 1)
+            me173x_din_trans[b]++;
+    }
+    me173x_din_samples++;
+    me173x_din_prev = w;
+}
 void msdc_dump_card_status(u32 card_status)
 {
 #if MSDC_DEBUG
@@ -869,6 +903,8 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
     /* warning that interrupts are not enabled */
  //   WARN_ON((MSDC_READ32(MSDC_INTEN) & intrs) != intrs);
     while (((sts = MSDC_READ32(MSDC_INT)) & intrs) == 0) {
+        if (host->id == 1)
+            me173x_sample_din();
         /* the registered IRQ handler may have
          * consumed and cleared the INT bits already; check its
          * latched status too or completions get lost. */

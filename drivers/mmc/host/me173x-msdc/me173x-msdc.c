@@ -457,7 +457,11 @@ static void __iomem *me173x_gpio_base_for_pin(int pin)
 
 static void me173x_gpio_set_mode(int pin, int mode)
 {
-	void __iomem *reg = me173x_gpio_base_for_pin(pin) + 0xC00 + (pin / 16) * 16;
+	/* Mode registers for all pins live in the GPIO0 block (the
+	 * vendor mt_set_gpio_mode_chip() always uses gpio_obj there,
+	 * unlike dir/dout/pull which select GPIO1 for pins 114..169).
+	 */
+	void __iomem *reg = me173x_gpio0_base + 0xC00 + (pin / 16) * 16;
 	int bit = (pin % 16) * 2;
 	u32 v = readl(reg);
 
@@ -524,7 +528,7 @@ static int me173x_combo_pins_setup(struct device *dev)
 		unsigned int dout176, dout225;
 
 		for (pin = 160; pin <= 171; pin++) {
-			void __iomem *reg = me173x_gpio_base_for_pin(pin) +
+			void __iomem *reg = me173x_gpio0_base +
 				0xC00 + (pin / 16) * 16;
 			unsigned int m = (readl(reg) >> ((pin % 16) * 2)) & 3;
 

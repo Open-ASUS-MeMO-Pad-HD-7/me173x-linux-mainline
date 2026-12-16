@@ -103,6 +103,7 @@ static const struct regulator_ops me173x_spm_reg_ops = {
 };
 
 static const struct regulator_desc me173x_spm_desc = {
+	.of_match = "regulator-vcore",
 	.name = "vcore",
 	.volt_table = me173x_vcore_voltages,
 	.n_voltages = ARRAY_SIZE(me173x_vcore_voltages),

@@ -33,10 +33,12 @@ static int me173x_spm_dvfs_set(struct me173x_spm_reg *reg, unsigned int level)
 	u32 v;
 	int retry;
 
+	pr_err("me173x-spm: dvfs set level %u\n", level);
 	v = readl(con);
 	writel((v & ~0x7) | level, con);
 	readl(con);
 	udelay(5);
+	pr_err("me173x-spm: dvfs written, polling ack\n");
 
 	for (retry = 0; retry < 2000; retry++) {
 		if (readl(con) & (1u << 31))

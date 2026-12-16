@@ -81,17 +81,21 @@ static int me173x_cpu_set_rate(struct clk_hw *hw, unsigned long rate,
 		armpll = 0x820A0000 + ((khz - 260000) / 3250) * 0x2000;
 
 	/* Switch via MAINPLL at a safe divider, program PLL, switch back. */
+	pr_err("me173x-clk: set_rate %lu Hz step1 div\n", rate);
 	me173x_clk_sync_writel(0x0A, clk->top + ME173X_TOP_CKDIV1);
 	v = readl(clk->top + ME173X_TOP_CKMUXSEL) & ~0xC;
 	me173x_clk_sync_writel(v | ME173X_MUX_MAINPLL,
 			       clk->top + ME173X_TOP_CKMUXSEL);
+	pr_err("me173x-clk: set_rate step2 mainpll\n");
 	me173x_clk_sync_writel(armpll, clk->apmixed + ME173X_ARMPLL_CON1);
 	mb();
 	udelay(30); /* PLL settle (vendor PLL_SETTLE_TIME) */
+	pr_err("me173x-clk: set_rate step3 con1 written\n");
 	v = readl(clk->top + ME173X_TOP_CKMUXSEL) & ~0xC;
 	me173x_clk_sync_writel(v | ME173X_MUX_ARMPLL,
 			       clk->top + ME173X_TOP_CKMUXSEL);
 	me173x_clk_sync_writel(0x00, clk->top + ME173X_TOP_CKDIV1);
+	pr_err("me173x-clk: set_rate step4 done\n");
 	return 0;
 }
 

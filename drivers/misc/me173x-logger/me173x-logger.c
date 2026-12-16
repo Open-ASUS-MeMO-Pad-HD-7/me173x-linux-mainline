@@ -69,13 +69,7 @@ void mt_usb_phy_poweron (void)
 	pr_err("me173x-logger: phy 1c done\n");
 	__raw_writeb (__raw_readb (PHY_REG (0x6a)) & ~0x04, PHY_REG (0x6a));
 	pr_err("me173x-logger: phy 6a done\n");
-	pr_err("me173x-logger: phy delay start\n");
-	/* udelay/mdelay removed: boot hangs inside the delay loop here
-	 * (build92: dead after "phy delay start", build88: dead in the
-	 * original mdelay(1)).  PHY settle delay is not critical during
-	 * bring-up; revisit once the delay/clocksource issue is clear.
-	 */
-	pr_err("me173x-logger: phy delay done\n");
+	mdelay (1);
 }
 
 void mt_usb_phy_savecurrent (void)

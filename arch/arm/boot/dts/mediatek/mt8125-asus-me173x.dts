@@ -15,7 +15,7 @@
 		#size-cells = <1>;
 		ranges;
 
-		bootargs = "console=tty0 fbcon=rotate:3 root=/dev/mmcblk0p2 rootfstype=ext4 rootwait rw";
+		bootargs = "console=tty0 fbcon=rotate:3 root=/dev/mmcblk0p2 rootfstype=ext4 rootwait rw nohz=off cpuidle.off=1";
 
 		fb0: framebuffer@bf600000 {
 			compatible = "simple-framebuffer";

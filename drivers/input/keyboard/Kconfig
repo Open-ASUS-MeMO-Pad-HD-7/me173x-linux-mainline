@@ -758,6 +758,14 @@ config KEYBOARD_MTK_PMIC
 	  To compile this driver as a module, choose M here: the
 	  module will be called pmic-keys.
 
+config KEYBOARD_ME173X_KPD
+	bool "MediaTek MT8125 keypad (ME173X)"
+	depends on OF
+	help
+	  Say Y here if you want to use the MediaTek keypad controller
+	  on ASUS MeMO Pad HD 7 (ME173X): Volume Up/Down keys, usable
+	  as a wakeup source via the wakeup-source DT property.
+
 config KEYBOARD_CYPRESS_SF
 	tristate "Cypress StreetFighter touchkey support"
 	depends on I2C

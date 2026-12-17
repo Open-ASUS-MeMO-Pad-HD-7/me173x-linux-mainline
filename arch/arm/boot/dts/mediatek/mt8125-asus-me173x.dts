@@ -30,7 +30,7 @@
 
 	aliases {
 		mmc0 = &mmc0;
-		mmc1 = &mmc1;
+		mmc3 = &mmc3;
 	};
 
 	memory@80000000 {
@@ -45,10 +45,19 @@
 		status = "okay";
 	};
 
-	mmc1: sdio@11260000 {
+	mmc3: sdio@11260000 {
 		compatible = "asus,me173x-msdc-sdio";
 		reg = <0 0x11260000 0 0x1000>;
 		interrupts = <GIC_SPI 42 IRQ_TYPE_LEVEL_LOW>;
+		status = "okay";
+	};
+
+	kpd: keypad@10015000 {
+		compatible = "me173x,kpd";
+		reg = <0 0x10015000 0 0x20>, <0 0x10001000 0 0x1000>,
+		      <0 0x10003000 0 0x1000>;
+		interrupts = <GIC_SPI 129 IRQ_TYPE_EDGE_FALLING>;
+		wakeup-source;
 		status = "okay";
 	};
 

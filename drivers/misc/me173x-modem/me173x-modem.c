@@ -88,6 +88,97 @@ static int me173x_sdio_writel(unsigned int fn, unsigned int addr, u32 val)
 	return 0;
 }
 
+/* Poll CHISR for RX_DONE; on completion read the packet from CRDR. */
+static int me173x_hif_poll_rx(struct device *dev, const char *tag)
+{
+	u32 reg = 0, rx_len = 0;
+	u8 *rxbuf;
+	unsigned int j;
+	int ret = -ETIMEDOUT;
+
+	for (j = 0; j < 100; j++) {
+		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
+		if (ret)
+			break;
+		if (reg & ME173X_CHISR_RX_DONE) {
+			rx_len = ME173X_CHISR_RX_LEN(reg);
+			ret = 0;
+			break;
+		}
+		msleep(10);
+	}
+	dev_info(dev, "%s CHISR=0x%08x rx_len=%u poll_ret=%d\n",
+		 tag, reg, rx_len, ret);
+	if (ret || !rx_len || rx_len > 4096)
+		return -ETIMEDOUT;
+
+	rxbuf = kmalloc(rx_len, GFP_KERNEL);
+	if (!rxbuf)
+		return -ENOMEM;
+	for (j = 0; j < rx_len; j++) {
+		ret = me173x_sdio_readb(1, ME173X_HIF_CRDR, &rxbuf[j]);
+		if (ret)
+			break;
+	}
+	dev_info(dev, "%s RX %u bytes ret=%d head=%16ph\n",
+		 tag, rx_len, ret, rxbuf);
+	kfree(rxbuf);
+	return ret ? ret : 0;
+}
+
+/* Send WMT_QUERY_STP with selectable HIF framing / write method,
+ * then poll for the reply.
+ */
+static int me173x_stp_try_query(struct device *dev, const char *tag,
+				int with_hif_hdr, int use_cmd53)
+{
+	static const u8 query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
+	u8 pkt[4 + 4 + sizeof(query) + 2];
+	unsigned int stp_len = 4 + sizeof(query) + 2;
+	unsigned int off = 0, total, j;
+	u32 reg;
+	int ret;
+
+	if (with_hif_hdr) {
+		pkt[off++] = stp_len & 0xff;
+		pkt[off++] = (stp_len >> 8) & 0xff;
+		pkt[off++] = 0;
+		pkt[off++] = 0;
+	}
+	pkt[off++] = 0x80;
+	pkt[off++] = (ME173X_STP_TYPE_WMT << 4) |
+		     ((sizeof(query) >> 8) & 0x0f);
+	pkt[off++] = sizeof(query) & 0xff;
+	pkt[off++] = 0x00;
+	memcpy(pkt + off, query, sizeof(query));
+	off += sizeof(query);
+	pkt[off++] = 0x00;
+	pkt[off++] = 0x00;
+	total = off;
+
+	ret = me173x_sdio_readl(1, ME173X_HIF_CTFSR, &reg);
+	dev_info(dev, "%s CTFSR before=0x%08x err=%d\n", tag, reg, ret);
+
+	if (use_cmd53) {
+		ret = me173x_sdio_write(1, ME173X_HIF_CTDR, pkt, total);
+	} else {
+		for (j = 0; j < total; j++) {
+			ret = me173x_sdio_writeb(1, ME173X_HIF_CTDR, pkt[j]);
+			if (ret)
+				break;
+		}
+	}
+	dev_info(dev, "%s TX %u bytes (hdr=%d cmd53=%d) ret=%d\n",
+		 tag, total, with_hif_hdr, use_cmd53, ret);
+	if (ret)
+		return ret;
+
+	ret = me173x_hif_poll_rx(dev, tag);
+	me173x_sdio_readl(1, ME173X_HIF_CTFSR, &reg);
+	dev_info(dev, "%s CTFSR after=0x%08x\n", tag, reg);
+	return ret;
+}
+
 static int me173x_modem_work(void *data)
 {
 	static const struct {
@@ -167,74 +258,38 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* First STP exchange: WMT_QUERY_STP over the HIF FIFO windows.
-	 * Frame: 4-byte HIF header (length LE16 + reserved) followed by
-	 * the STP packet (0x80, type<<4|len_hi, len_lo, 0x00, payload,
-	 * 0x00 0x00), written byte-wise to the CTDR window; the reply
-	 * is read byte-wise from CRDR when CHISR reports RX_DONE.
+	/* STP parser resync, then try WMT_QUERY_STP framing variants
+	 * until the chip answers.  The HIF FIFO window mechanics are
+	 * not documented in the available sources, so each variant is
+	 * attempted in turn with its own RX poll.
 	 */
 	{
-		static const u8 query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
-		u8 pkt[4 + 4 + sizeof(query) + 2];
-		unsigned int stp_len = 4 + sizeof(query) + 2;
-		unsigned int total = 4 + stp_len;
-		unsigned int j, rx_len;
-		u8 *rxbuf = NULL;
+		static const struct {
+			const char *tag;
+			int hdr;
+			int cmd53;
+		} attempts[] = {
+			{ "cmd53+hif", 1, 1 },
+			{ "cmd52+nohdr", 0, 0 },
+			{ "cmd53+nohdr", 0, 1 },
+		};
+		unsigned int j, a;
 
-		pkt[0] = stp_len & 0xff;
-		pkt[1] = (stp_len >> 8) & 0xff;
-		pkt[2] = 0;
-		pkt[3] = 0;
-		pkt[4] = 0x80;
-		pkt[5] = (ME173X_STP_TYPE_WMT << 4) | ((sizeof(query) >> 8) & 0x0f);
-		pkt[6] = sizeof(query) & 0xff;
-		pkt[7] = 0x00;
-		memcpy(pkt + 8, query, sizeof(query));
-		pkt[8 + sizeof(query)] = 0x00;
-		pkt[8 + sizeof(query) + 1] = 0x00;
+		for (j = 0; j < 4; j++)
+			me173x_sdio_writeb(1, ME173X_HIF_CTDR, 0x7f);
+		msleep(100);
+		dev_info(dev, "STP resync sent\n");
+		me173x_hif_poll_rx(dev, "post-resync");
 
-		ret = me173x_sdio_readl(1, ME173X_HIF_CTFSR, &reg);
-		dev_info(dev, "HIF CTFSR before TX=0x%08x err=%d\n", reg, ret);
-
-		for (j = 0; j < total; j++) {
-			ret = me173x_sdio_writeb(1, ME173X_HIF_CTDR, pkt[j]);
-			if (ret) {
-				dev_err(dev, "CTDR write byte %u failed %d\n",
-					j, ret);
+		for (a = 0; a < ARRAY_SIZE(attempts); a++) {
+			ret = me173x_stp_try_query(dev, attempts[a].tag,
+						   attempts[a].hdr,
+						   attempts[a].cmd53);
+			dev_info(dev, "attempt %s ret=%d\n",
+				 attempts[a].tag, ret);
+			if (!ret)
 				break;
-			}
-		}
-		dev_info(dev, "STP QUERY_STP TX %u bytes ret=%d\n", total, ret);
-
-		rx_len = 0;
-		reg = 0;
-		for (j = 0; j < 200; j++) {
-			ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
-			if (ret)
-				break;
-			if (reg & ME173X_CHISR_RX_DONE) {
-				rx_len = ME173X_CHISR_RX_LEN(reg);
-				break;
-			}
-			msleep(10);
-		}
-		dev_info(dev, "CHISR poll done reg=0x%08x err=%d rx_len=%u\n",
-			 reg, ret, rx_len);
-
-		if (rx_len && rx_len <= 4096) {
-			rxbuf = kmalloc(rx_len, GFP_KERNEL);
-			if (rxbuf) {
-				for (j = 0; j < rx_len; j++) {
-					ret = me173x_sdio_readb(1,
-								ME173X_HIF_CRDR,
-								&rxbuf[j]);
-					if (ret)
-						break;
-				}
-				dev_info(dev, "RX %u bytes ret=%d head=%8ph\n",
-					 rx_len, ret, rxbuf);
-				kfree(rxbuf);
-			}
+			msleep(100);
 		}
 	}
 

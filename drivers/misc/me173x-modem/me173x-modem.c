@@ -84,18 +84,16 @@ static int me173x_sdio_readl(unsigned int fn, unsigned int addr, u32 *val)
 	return 0;
 }
 
+/*
+ * 32-bit HIF writes go as one CMD53 transaction: assembling them
+ * from 4x CMD52 byte writes only ever delivered the low byte to
+ * the CHLPCR command bits (bit8 own-request never landed).
+ */
 static int me173x_sdio_writel(unsigned int fn, unsigned int addr, u32 val)
 {
-	u8 b[4];
-	int i, ret;
+	u32 le = cpu_to_le32(val);
 
-	for (i = 0; i < 4; i++) {
-		b[i] = val >> (8 * i);
-		ret = me173x_sdio_writeb(fn, addr + i, b[i]);
-		if (ret)
-			return ret;
-	}
-	return 0;
+	return me173x_sdio_write(fn, addr, &le, 4);
 }
 
 /* Poll CHISR for RX_DONE; on completion read the packet from CRDR. */

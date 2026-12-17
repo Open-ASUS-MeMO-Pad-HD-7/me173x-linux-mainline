@@ -798,6 +798,8 @@ static int me173x_msdc_init_work_sdio(void *data)
 
 /* ---- SDIO accessors for me173x-modem (see me173x-sdio.h) ---- */
 extern int me173x_mmc_sdio_enable_func(struct sdio_func *func);
+extern int me173x_mmc_sdio_set_block_size(struct sdio_func *func,
+					  unsigned int blksz);
 extern int me173x_mmc_sdio_memcpy_fromio(struct sdio_func *func,
 					void *dst, unsigned int addr,
 					int count);
@@ -821,11 +823,22 @@ EXPORT_SYMBOL_GPL(me173x_sdio_ready);
 int me173x_sdio_enable_func1(void)
 {
 	struct mmc_card *card = me173x_sdio_card();
+	int ret;
 
 	if (!card || !card->io_func[0])
 		return -ENODEV;
-	return me173x_mmc_sdio_enable_func(card->io_func[0]) ?
+	ret = me173x_mmc_sdio_enable_func(card->io_func[0]) ? -EIO : 0;
+	if (ret)
+		return ret;
+	/* The CMD53 helper (me173x_mmc_sdio_io_rw_ext_helper) divides
+	 * by func->cur_blksize; nothing set it during enumeration, so
+	 * multi-byte transfers trapped on division by zero.  Set the
+	 * standard 512-byte block size the STP HIF expects.
+	 */
+	ret = me173x_mmc_sdio_set_block_size(card->io_func[0], 512) ?
 		-EIO : 0;
+	pr_info("me173x-msdc-sdio: func1 block size set ret=%d\n", ret);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(me173x_sdio_enable_func1);
 

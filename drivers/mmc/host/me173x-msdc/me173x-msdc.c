@@ -798,6 +798,7 @@ static int me173x_msdc_init_work_sdio(void *data)
 
 /* ---- SDIO accessors for me173x-modem (see me173x-sdio.h) ---- */
 extern int me173x_mmc_sdio_enable_func(struct sdio_func *func);
+extern void msdc_intr_sdio(struct mmc_host *host, int enable);
 extern int me173x_mmc_sdio_set_block_size(struct sdio_func *func,
 					  unsigned int blksz);
 extern int me173x_mmc_sdio_memcpy_fromio(struct sdio_func *func,
@@ -842,7 +843,15 @@ int me173x_sdio_enable_func1(void)
 	ret = me173x_mmc_sdio_set_block_size(card->io_func[0], 512) ?
 		-EIO : 0;
 	pr_info("me173x-msdc-sdio: func1 block size set ret=%d\n", ret);
-	return ret;
+	if (ret)
+		return ret;
+	/* Enable in-band SDIO interrupts (SDC_CFG_SDIOIDE) like the
+	 * vendor sdio_claim_irq() does; the modem acks pending
+	 * interrupts by reading the CCCR interrupt status.
+	 */
+	msdc_intr_sdio(card->host, 1);
+	pr_info("me173x-msdc-sdio: func1 SDIO interrupts enabled\n");
+	return 0;
 }
 EXPORT_SYMBOL_GPL(me173x_sdio_enable_func1);
 

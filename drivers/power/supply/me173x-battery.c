@@ -588,6 +588,19 @@ static void me173x_battery_service(struct me173x_battery *bat)
 	if (ret)
 		return;
 
+	/* Keep the bootloader-armed PMIC charger watchdog off. */
+	{
+		u16 chr_con23 = 0;
+
+		if (!me173x_pmic_read(bat, PMIC_CHR_CON23, &chr_con23) &&
+		    (chr_con23 & BIT(4))) {
+			me173x_pmic_write(bat, PMIC_CHR_CON23,
+					  (chr_con23 & ~BIT(4)) | BIT(8));
+			dev_warn(bat->dev, "PMIC CHRWDT re-armed (0x%04x), disabled again\n",
+				 chr_con23);
+		}
+	}
+
 	bat->charger_present = (chr_con0 & PMIC_CHRDET) &&
 			       !(chr_con0 & PMIC_VCDT_HV_DET);
 	if (!bat->charger_present) {
@@ -942,9 +955,17 @@ static int me173x_battery_probe(struct platform_device *pdev)
 				 chr_con23, chr_con23 & 0xf,
 				 !!(chr_con23 & BIT(4)), !!(chr_con23 & BIT(8)));
 			if (chr_con23 & BIT(4)) {
-				me173x_pmic_write(bat, PMIC_CHR_CON23,
-						  chr_con23 & ~BIT(4));
-				dev_info(dev, "PMIC CHRWDT disabled\n");
+				u16 after = 0;
+
+				/* PMIC register writes only take effect
+				 * with the WR trigger bit (bit8) set, as
+				 * the vendor upmu setters do implicitly.
+				 */
+				ret = me173x_pmic_write(bat, PMIC_CHR_CON23,
+							(chr_con23 & ~BIT(4)) | BIT(8));
+				me173x_pmic_read(bat, PMIC_CHR_CON23, &after);
+				dev_info(dev, "PMIC CHRWDT disable ret=%d CHR_CON23=0x%04x -> 0x%04x\n",
+					 ret, chr_con23, after);
 			}
 			{
 				u16 fg = 0, ia = 0, ib = 0, sa = 0, sb = 0;

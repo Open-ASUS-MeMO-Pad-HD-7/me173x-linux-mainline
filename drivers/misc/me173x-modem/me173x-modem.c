@@ -45,14 +45,24 @@
 #define ME173X_HIF_CRDR		0x001c
 
 /* CHISR bits */
+#define ME173X_CHISR_FW_OWN_BACK	BIT(0)
 #define ME173X_CHISR_RX_DONE	BIT(1)
+#define ME173X_CHISR_TX_EMPTY	BIT(2)
 #define ME173X_CHISR_RX_LEN(reg)	((reg) >> 16)
+
+/* STP-SDIO framing: 4-byte HIF header (LE16 length + reserved),
+ * transfers are padded to a multiple of the 512-byte SDIO block.
+ */
+#define ME173X_STP_HIF_HDR_LEN	4
+#define ME173X_STP_SDIO_BLK_SIZE	512
 
 /* STP task indices (match the vendor planning: BT/FM/GPS/WIFI/WMT) */
 #define ME173X_STP_TYPE_WMT	4
 
 /* CHLPCR bits */
 #define ME173X_CHLPCR_FW_INT_EN	BIT(0)
+#define ME173X_CHLPCR_FW_OWN_REQ_SET	0x100
+#define ME173X_CHLPCR_FW_OWN_REQ_CLR	0x200
 /* CHIER bits (mirror the CHISR positions) */
 #define ME173X_CHIER_INIT	(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(7))
 
@@ -96,7 +106,7 @@ static int me173x_hif_poll_rx(struct device *dev, const char *tag)
 	unsigned int j;
 	int ret = -ETIMEDOUT;
 
-	for (j = 0; j < 100; j++) {
+	for (j = 0; j < 200; j++) {
 		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 		if (ret)
 			break;
@@ -105,7 +115,7 @@ static int me173x_hif_poll_rx(struct device *dev, const char *tag)
 			ret = 0;
 			break;
 		}
-		msleep(10);
+		msleep(10); /* 200 iterations = 2 second RX window */
 	}
 	dev_info(dev, "%s CHISR=0x%08x rx_len=%u poll_ret=%d\n",
 		 tag, reg, rx_len, ret);
@@ -126,57 +136,99 @@ static int me173x_hif_poll_rx(struct device *dev, const char *tag)
 	return ret ? ret : 0;
 }
 
-/* Send WMT_QUERY_STP with selectable HIF framing / write method,
- * then poll for the reply.
+/* Request HIF ownership from the firmware (CHLPCR FW_OWN_REQ_SET)
+ * and wait for the hand-over (FW_OWN_BACK_INT in CHISR).  The vendor
+ * STP-SDIO TX path always does this dance around the FIFO write;
+ * without it the chip ignores CTDR traffic.
  */
-static int me173x_stp_try_query(struct device *dev, const char *tag,
-				int with_hif_hdr, int use_cmd53)
+static int me173x_hif_own_acquire(struct device *dev)
 {
-	static const u8 query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
-	u8 pkt[4 + 4 + sizeof(query) + 2];
-	unsigned int stp_len = 4 + sizeof(query) + 2;
-	unsigned int off = 0, total, j;
-	u32 reg;
+	u32 chisr = 0, ctfsr = 0;
+	unsigned int j;
+	int ret = -ETIMEDOUT;
+
+	ret = me173x_sdio_writel(1, ME173X_HIF_CHLPCR,
+				 ME173X_CHLPCR_FW_OWN_REQ_SET);
+	dev_info(dev, "own-set write ret=%d\n", ret);
+	for (j = 0; j < 100; j++) {
+		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &chisr);
+		if (ret)
+			break;
+		if (chisr & ME173X_CHISR_FW_OWN_BACK) {
+			ret = 0;
+			break;
+		}
+		msleep(1);
+	}
+	dev_info(dev, "own-acquire CHISR=0x%08x ret=%d\n", chisr, ret);
+	me173x_sdio_readl(1, ME173X_HIF_CTFSR, &ctfsr);
+	dev_info(dev, "CTFSR after own-acquire=0x%08x\n", ctfsr);
+	return ret;
+}
+
+static void me173x_hif_own_release(struct device *dev)
+{
+	u32 reg = 0;
+	int ret = me173x_sdio_writel(1, ME173X_HIF_CHLPCR,
+				     ME173X_CHLPCR_FW_OWN_REQ_CLR);
+
+	me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &reg);
+	dev_info(dev, "own-release ret=%d CHLPCR=0x%08x\n", ret, reg);
+}
+
+/* Send one WMT payload as an STP packet (type WMT) over SDIO HIF:
+ * own-acquire, HIF header + STP frame padded to 512 bytes written
+ * byte-wise (CMD52) to CTDR, own-release.  CMD52 is used because
+ * the glue CMD53 helper needs cur_blksize set (fixed separately).
+ */
+static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
+			       unsigned int len)
+{
+	unsigned int stp_len = len + 6;
+	unsigned int total = ME173X_STP_HIF_HDR_LEN + stp_len;
+	unsigned int padded = round_up(total, ME173X_STP_SDIO_BLK_SIZE);
+	u8 *pkt;
+	unsigned int j;
+	u32 reg = 0;
 	int ret;
 
-	if (with_hif_hdr) {
-		pkt[off++] = stp_len & 0xff;
-		pkt[off++] = (stp_len >> 8) & 0xff;
-		pkt[off++] = 0;
-		pkt[off++] = 0;
-	}
-	pkt[off++] = 0x80;
-	pkt[off++] = (ME173X_STP_TYPE_WMT << 4) |
-		     ((sizeof(query) >> 8) & 0x0f);
-	pkt[off++] = sizeof(query) & 0xff;
-	pkt[off++] = 0x00;
-	memcpy(pkt + off, query, sizeof(query));
-	off += sizeof(query);
-	pkt[off++] = 0x00;
-	pkt[off++] = 0x00;
-	total = off;
+	pkt = kzalloc(padded, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
 
-	ret = me173x_sdio_readl(1, ME173X_HIF_CTFSR, &reg);
-	dev_info(dev, "%s CTFSR before=0x%08x err=%d\n", tag, reg, ret);
+	pkt[0] = stp_len & 0xff;
+	pkt[1] = (stp_len >> 8) & 0xff;
+	pkt[4] = 0x80;
+	pkt[5] = (ME173X_STP_TYPE_WMT << 4) | ((len >> 8) & 0x0f);
+	pkt[6] = len & 0xff;
+	/* pkt[7], the two trailing STP bytes and the padding stay 0. */
+	memcpy(pkt + 8, payload, len);
 
-	if (use_cmd53) {
-		ret = me173x_sdio_write(1, ME173X_HIF_CTDR, pkt, total);
-	} else {
-		for (j = 0; j < total; j++) {
-			ret = me173x_sdio_writeb(1, ME173X_HIF_CTDR, pkt[j]);
-			if (ret)
-				break;
+	me173x_hif_own_acquire(dev);
+
+	for (j = 0; j < padded; j++) {
+		ret = me173x_sdio_writeb(1, ME173X_HIF_CTDR, pkt[j]);
+		if (ret) {
+			dev_err(dev, "CTDR write byte %u failed %d\n", j, ret);
+			break;
 		}
 	}
-	dev_info(dev, "%s TX %u bytes (hdr=%d cmd53=%d) ret=%d\n",
-		 tag, total, with_hif_hdr, use_cmd53, ret);
+	dev_info(dev, "STP TX padded %u bytes (valid %u) ret=%d\n",
+		 padded, total, ret);
+	kfree(pkt);
 	if (ret)
 		return ret;
 
-	ret = me173x_hif_poll_rx(dev, tag);
-	me173x_sdio_readl(1, ME173X_HIF_CTFSR, &reg);
-	dev_info(dev, "%s CTFSR after=0x%08x\n", tag, reg);
-	return ret;
+	for (j = 0; j < 50; j++) {
+		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
+		if (ret || (reg & ME173X_CHISR_FW_OWN_BACK))
+			break;
+		msleep(1);
+	}
+	dev_info(dev, "post-TX CHISR=0x%08x ret=%d\n", reg, ret);
+
+	me173x_hif_own_release(dev);
+	return 0;
 }
 
 static int me173x_modem_work(void *data)
@@ -258,39 +310,24 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* STP parser resync, then try WMT_QUERY_STP framing variants
-	 * until the chip answers.  The HIF FIFO window mechanics are
-	 * not documented in the available sources, so each variant is
-	 * attempted in turn with its own RX poll.
+	/* STP resync, then one WMT_QUERY_STP through the
+	 * own-acquire -> CTDR -> own-release dance and a 2 s RX poll.
+	 * A reply here validates the HIF FIFO transport before the
+	 * firmware patch download is implemented on top of it.
 	 */
 	{
-		static const struct {
-			const char *tag;
-			int hdr;
-			int cmd53;
-		} attempts[] = {
-			{ "cmd53+hif", 1, 1 },
-			{ "cmd52+nohdr", 0, 0 },
-			{ "cmd53+nohdr", 0, 1 },
-		};
-		unsigned int j, a;
+		static const u8 query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
+		unsigned int j;
 
 		for (j = 0; j < 4; j++)
 			me173x_sdio_writeb(1, ME173X_HIF_CTDR, 0x7f);
 		msleep(100);
 		dev_info(dev, "STP resync sent\n");
-		me173x_hif_poll_rx(dev, "post-resync");
 
-		for (a = 0; a < ARRAY_SIZE(attempts); a++) {
-			ret = me173x_stp_try_query(dev, attempts[a].tag,
-						   attempts[a].hdr,
-						   attempts[a].cmd53);
-			dev_info(dev, "attempt %s ret=%d\n",
-				 attempts[a].tag, ret);
-			if (!ret)
-				break;
-			msleep(100);
-		}
+		ret = me173x_stp_send_wmt(dev, query, sizeof(query));
+		dev_info(dev, "QUERY_STP send ret=%d\n", ret);
+		ret = me173x_hif_poll_rx(dev, "query-rx");
+		dev_info(dev, "QUERY_STP rx ret=%d\n", ret);
 	}
 
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);

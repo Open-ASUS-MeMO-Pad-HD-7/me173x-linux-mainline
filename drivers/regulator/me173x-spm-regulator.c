@@ -18,6 +18,18 @@
 #include <linux/err.h>
 
 #define ME173X_SPM_AP_DVFS_CON_SET	0x604
+#define ME173X_SPM_POWERON_CONFIG_SET	0x000
+#define ME173X_SPM_POWER_ON_VAL0	0x010
+#define ME173X_SPM_POWER_ON_VAL1	0x014
+#define ME173X_SPM_CPU_PWR_CON		0x208
+#define ME173X_SPM_PCM_CON0		0x310
+#define ME173X_SPM_PCM_CON1		0x314
+#define ME173X_SPM_PCM_PWR_IO_EN	0x358
+#define ME173X_SPM_CLK_CON		0x400
+#define ME173X_SPM_WAKEUP_EVENT_MASK	0x810
+#define ME173X_SPM_SLEEP_ISR_MASK	0x900
+#define ME173X_SPM_SLEEP_ISR_STATUS	0x904
+#define ME173X_SPM_PROJECT_CODE		0x0b16
 
 struct me173x_spm_reg {
 	void __iomem *regs;
@@ -129,6 +141,58 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 	reg->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(reg->regs))
 		return PTR_ERR(reg->regs);
+
+	/*
+	 * The tablet dies at ~330 s uptime in every boot (tick and
+	 * detector stop, external IRQs still run).  GPT sched_clock,
+	 * GPT clocksource/clockevent and journald sync have been
+	 * ruled out.  The SPM PCM firmware is left in whatever state
+	 * LK/UEFI programmed; dump the relevant registers, then put
+	 * the PCM through the vendor spm_module_init() sequence so
+	 * its sleep/timer state is known-good instead of inherited.
+	 * If the machine survives past 330 s after this, the PCM
+	 * state left by the bootloader was the killer.
+	 */
+	{
+		static const struct {
+			const char *name;
+			unsigned int off;
+		} spm_regs[] = {
+			{ "PWRON_CFG", ME173X_SPM_POWERON_CONFIG_SET },
+			{ "PON_VAL0", ME173X_SPM_POWER_ON_VAL0 },
+			{ "PON_VAL1", ME173X_SPM_POWER_ON_VAL1 },
+			{ "CPU_PWR_CON", ME173X_SPM_CPU_PWR_CON },
+			{ "PCM_CON0", ME173X_SPM_PCM_CON0 },
+			{ "PCM_CON1", ME173X_SPM_PCM_CON1 },
+			{ "PCM_PWR_IO_EN", ME173X_SPM_PCM_PWR_IO_EN },
+			{ "CLK_CON", ME173X_SPM_CLK_CON },
+			{ "WAKEUP_MASK", ME173X_SPM_WAKEUP_EVENT_MASK },
+			{ "ISR_MASK", ME173X_SPM_SLEEP_ISR_MASK },
+			{ "ISR_STATUS", ME173X_SPM_SLEEP_ISR_STATUS },
+		};
+		unsigned int i;
+		u32 key = ME173X_SPM_PROJECT_CODE << 16;
+
+		for (i = 0; i < ARRAY_SIZE(spm_regs); i++)
+			dev_info(dev, "SPM %s=0x%08x (bootloader state)\n",
+				 spm_regs[i].name,
+				 readl(reg->regs + spm_regs[i].off));
+
+		/* Vendor spm_module_init() sequence (sync writes). */
+#define SPM_SYNC_WRITEL(v, r) do { writel(v, reg->regs + (r)); readl(reg->regs + (r)); } while (0)
+		SPM_SYNC_WRITEL(key | 1U, ME173X_SPM_POWERON_CONFIG_SET);
+		SPM_SYNC_WRITEL(0, ME173X_SPM_POWER_ON_VAL0);
+		SPM_SYNC_WRITEL(0x00215800, ME173X_SPM_POWER_ON_VAL1);
+		SPM_SYNC_WRITEL(0, ME173X_SPM_PCM_PWR_IO_EN);
+		SPM_SYNC_WRITEL(key | BIT(15), ME173X_SPM_PCM_CON0);
+		SPM_SYNC_WRITEL(key, ME173X_SPM_PCM_CON0);
+		SPM_SYNC_WRITEL(BIT(8) | BIT(9) | BIT(10), ME173X_SPM_CLK_CON);
+		SPM_SYNC_WRITEL(0xffffffffU, ME173X_SPM_WAKEUP_EVENT_MASK);
+		SPM_SYNC_WRITEL(0x0008, ME173X_SPM_SLEEP_ISR_MASK);
+		SPM_SYNC_WRITEL(0x0018, ME173X_SPM_SLEEP_ISR_STATUS);
+#undef SPM_SYNC_WRITEL
+		dev_info(dev, "SPM PCM reset to vendor init state\n");
+	}
 
 	pr_err("me173x-spm: dvfs_con raw=0x%x\n",
 	       readl(reg->regs + ME173X_SPM_AP_DVFS_CON_SET));

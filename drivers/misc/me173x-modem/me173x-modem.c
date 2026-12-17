@@ -517,10 +517,14 @@ static int me173x_modem_work(void *data)
 
 			frag = kmalloc(5 + 1000, GFP_KERNEL);
 			if (frag) {
+				/* WMT_PATCH_CMD layout: [opcode][subop]
+				 * [len_lo][len_hi][flag]; the vendor writes
+				 * cmdLen into bytes 2..3, byte 1 stays 0x01.
+				 */
 				frag[0] = 0x01;
-				frag[1] = cmdlen & 0xff;
-				frag[2] = (cmdlen >> 8) & 0xff;
-				frag[3] = 0x00;
+				frag[1] = 0x01;
+				frag[2] = cmdlen & 0xff;
+				frag[3] = (cmdlen >> 8) & 0xff;
 				frag[4] = 0x01; /* WMT_PATCH_FRAG_1ST */
 				memcpy(frag + 5, pfw->data + 28, 1000);
 				dev_info(dev, "patch hdr date=%15ph hw=0x%04x sw=0x%04x\n",

@@ -213,6 +213,11 @@ static int me173x_hif_poll_rx_owned(struct device *dev, const char *tag)
 		return ret;
 	}
 	for (j = 0; j < 200 && !rx_len; j++) {
+		u8 istat = 0;
+
+		me173x_sdio_readb(0, 0x03, &istat);
+		if (istat)
+			dev_info(dev, "%s poll%u CCCR INT=0x%02x CHISRnext\n", tag, j, istat);
 		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 		if (ret)
 			break;
@@ -279,6 +284,13 @@ static int me173x_hif_own_acquire(struct device *dev)
 		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &chisr);
 		if (ret)
 			break;
+		{
+			u8 istat = 0;
+
+			me173x_sdio_readb(0, 0x03, &istat);
+			if (istat)
+				dev_info(dev, "own poll%u CCCR INT=0x%02x\n", j, istat);
+		}
 		if ((chlpcr & ME173X_CHLPCR_FW_OWN_REQ_SET) ||
 		    (chisr & ME173X_CHISR_FW_OWN_BACK)) {
 			found = true;
@@ -540,8 +552,8 @@ static int me173x_modem_work(void *data)
 
 		ret = me173x_sdio_readb(0, 0x04, &ien);
 		if (!ret)
-			ret = me173x_sdio_writeb(0, 0x04, ien & ~BIT(1));
-		dev_info(dev, "CCCR IEN clear ret=%d (was 0x%02x)\n", ret, ien);
+			ret = me173x_sdio_writeb(0, 0x04, ien | BIT(1));
+		dev_info(dev, "CCCR IEN set ret=%d (was 0x%02x)\n", ret, ien);
 	}
 
 	/* HIF interrupt-path bring-up: enable the status bits we poll
@@ -620,12 +632,12 @@ static int me173x_modem_work(void *data)
 		}
 		ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
 					  ME173X_STP_SDIO_BLK_SIZE,
-					  true, false, true);
-		dev_info(dev, "FRAG0-cmd53 send ret=%d\n", ret);
-		me173x_hif_sample(dev, "frag0-cmd53", 30, 100);
-		ret = me173x_hif_poll_rx_owned(dev, "frag0-cmd53");
-		dev_info(dev, "FRAG0-cmd53 owned-rx ret=%d\n", ret);
-		me173x_hif_blind_read(dev, "frag0-cmd53");
+					  true, false, false);
+		dev_info(dev, "FRAG0-ien send ret=%d\n", ret);
+		me173x_hif_sample(dev, "frag0-ien", 30, 100);
+		ret = me173x_hif_poll_rx_owned(dev, "frag0-ien");
+		dev_info(dev, "FRAG0-ien owned-rx ret=%d\n", ret);
+		me173x_hif_blind_read(dev, "frag0-ien");
 		kfree(frag);
 frag_out:
 		if (pfw)

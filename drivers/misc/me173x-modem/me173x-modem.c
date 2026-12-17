@@ -579,7 +579,7 @@ static int me173x_modem_work(void *data)
 	 * CHISR and blind-reading candidate RX offsets.
 	 */
 	{
-		static const unsigned int tx_offs[] = { 0x28, 0x2c, 0x30 };
+		static const unsigned int tx_offs[] = { 0x18 };
 		static const unsigned int rx_offs[] = { 0x1c, 0x30, 0x34 };
 		const struct firmware *pfw = NULL;
 		u8 *frag = NULL;
@@ -620,8 +620,15 @@ static int me173x_modem_work(void *data)
 			memcpy(pkt + 8, frag, 5 + 1000);
 
 			me173x_hif_own_acquire(dev);
-			for (j = 0; j < padded; j++) {
-				tret = me173x_sdio_writeb(1, tx_offs[a], pkt[j]);
+			/* CMD53 byte-mode in 256-byte chunks (vendor
+			 * sdio_writesb style); the glue helper decides
+			 * block vs byte mode from the chunk size.
+			 */
+			for (j = 0; j < padded; j += 256) {
+				unsigned int chunk = min(padded - j, 256U);
+
+				tret = me173x_sdio_write_fifo(1, tx_offs[a],
+							      pkt + j, chunk);
 				if (tret)
 					break;
 			}

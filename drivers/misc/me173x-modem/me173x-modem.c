@@ -209,16 +209,45 @@ static void me173x_hif_own_release(struct device *dev)
 	dev_info(dev, "own-release ret=%d CHLPCR=0x%08x\n", ret, reg);
 }
 
+/* Sample CHISR/CTFSR for a while, logging every change: shows
+ * whether the firmware consumes the TX packet (TX_COMPLETE_COUNT,
+ * TX_EMPTY, CTFSR returning towards 0) and when RX_DONE appears.
+ */
+static void me173x_hif_sample(struct device *dev, const char *tag,
+			      int n, int ms)
+{
+	u32 chisr = 0xffffffff, ctfsr = 0xffffffff, nchisr, nctfsr;
+	int i, ret;
+
+	for (i = 0; i < n; i++) {
+		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &nchisr);
+		if (ret)
+			break;
+		ret = me173x_sdio_readl(1, ME173X_HIF_CTFSR, &nctfsr);
+		if (ret)
+			break;
+		if (nchisr != chisr || nctfsr != ctfsr) {
+			chisr = nchisr;
+			ctfsr = nctfsr;
+			dev_info(dev, "%s sample%u CHISR=0x%08x CTFSR=0x%08x\n",
+				 tag, i, chisr, ctfsr);
+		}
+		msleep(ms);
+	}
+}
+
 /* Send one WMT payload as an STP packet (type WMT) over SDIO HIF:
  * own-acquire, HIF header + STP frame padded to 512 bytes written
  * byte-wise (CMD52) to CTDR, own-release.  CMD52 is used because
  * the glue CMD53 helper needs cur_blksize set (fixed separately).
  */
 static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
-			       unsigned int len, bool pad)
+			       unsigned int len, bool pad, bool acquire,
+			       bool hdr_len_includes_hdr)
 {
 	unsigned int stp_len = len + 6;
 	unsigned int total = ME173X_STP_HIF_HDR_LEN + stp_len;
+	unsigned int hif_len = hdr_len_includes_hdr ? total : stp_len;
 	unsigned int padded = pad ? round_up(total, ME173X_STP_SDIO_BLK_SIZE)
 				  : total;
 	u8 *pkt;
@@ -230,15 +259,16 @@ static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
 	if (!pkt)
 		return -ENOMEM;
 
-	pkt[0] = stp_len & 0xff;
-	pkt[1] = (stp_len >> 8) & 0xff;
+	pkt[0] = hif_len & 0xff;
+	pkt[1] = (hif_len >> 8) & 0xff;
 	pkt[4] = 0x80;
 	pkt[5] = (ME173X_STP_TYPE_WMT << 4) | ((len >> 8) & 0x0f);
 	pkt[6] = len & 0xff;
 	/* pkt[7], the two trailing STP bytes and the padding stay 0. */
 	memcpy(pkt + 8, payload, len);
 
-	me173x_hif_own_acquire(dev);
+	if (acquire)
+		me173x_hif_own_acquire(dev);
 
 	ret = me173x_sdio_write_fifo(1, ME173X_HIF_CTDR, pkt, padded);
 	if (ret)
@@ -258,7 +288,8 @@ static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
 	}
 	dev_info(dev, "post-TX CHISR=0x%08x ret=%d\n", reg, ret);
 
-	me173x_hif_own_release(dev);
+	if (acquire)
+		me173x_hif_own_release(dev);
 	return 0;
 }
 
@@ -341,11 +372,13 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* First real SDIO exchange: WMT_PATCH_ADDRESS_CMD (the ROM
-	 * must answer it before patch download).  No 0x7f resync:
-	 * in SDIO mode those bytes would be parsed as a bogus HIF
-	 * header by the chip.  Try the vendor-style 512-byte padded
-	 * block first, then the exact-length frame.
+	/* Diagnostic attempts for why the chip never answers
+	 * PATCH_ADDRESS_CMD, each with its own RX poll:
+	 *  A: driver-own dance, padded, HIF len = STP packet len
+	 *  B: no ownership dance at all (write while FW owns)
+	 *  C: HIF len includes the 4-byte HIF header itself
+	 * Sampling CHISR/CTFSR after TX shows whether the firmware
+	 * consumes the packet (TX_COMPLETE_COUNT/TX_EMPTY/CTFSR).
 	 */
 	{
 		static const u8 patch_addr_cmd[] = {
@@ -353,21 +386,34 @@ static int me173x_modem_work(void *data)
 			0xD4, 0x01, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x00,
 			0xff, 0xff, 0xff, 0xff
 		};
-		int attempt;
+		static const struct {
+			const char *tag;
+			bool acquire;
+			bool hdr_includes;
+		} attempts[] = {
+			{ "A-acquire", true, false },
+			{ "B-noacquire", false, false },
+			{ "C-hdrincl", true, true },
+		};
+		unsigned int a;
 
-		for (attempt = 0; attempt < 2; attempt++) {
-			bool pad = attempt == 0;
-
+		for (a = 0; a < ARRAY_SIZE(attempts); a++) {
 			ret = me173x_stp_send_wmt(dev, patch_addr_cmd,
-						  sizeof(patch_addr_cmd), pad);
-			dev_info(dev, "PATCH_ADDR(attempt %d pad=%d) send ret=%d\n",
-				 attempt, pad, ret);
-			ret = me173x_hif_poll_rx(dev, pad ? "patch-addr-pad" :
-						  "patch-addr-raw");
-			dev_info(dev, "PATCH_ADDR(attempt %d) rx ret=%d\n",
-				 attempt, ret);
+						  sizeof(patch_addr_cmd),
+						  true, attempts[a].acquire,
+						  attempts[a].hdr_includes);
+			dev_info(dev, "%s send ret=%d\n",
+				 attempts[a].tag, ret);
+			me173x_hif_sample(dev, attempts[a].tag, 20, 50);
+			ret = me173x_hif_poll_rx(dev, attempts[a].tag);
+			dev_info(dev, "%s rx ret=%d\n", attempts[a].tag, ret);
 			if (!ret)
 				break;
+			/* Force a known ownership state for the next try. */
+			me173x_sdio_writel(1, ME173X_HIF_CHLPCR,
+					   ME173X_CHLPCR_FW_OWN_REQ_SET |
+					   ME173X_CHLPCR_FW_INT_EN);
+			msleep(200);
 		}
 	}
 

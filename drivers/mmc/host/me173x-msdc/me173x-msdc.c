@@ -539,16 +539,11 @@ static int me173x_combo_pins_setup(struct device *dev)
 		me173x_gpio_pull_enable(pin, 1);
 	}
 
-	/* Combo PMU_EN and RST (GPIO225): GPIO out, driven low.  The
-	 * two ASUS DCTs disagree on PMU_EN: asus89_tb_jb2 says GPIO176,
-	 * the lksrc-asus project says GPIO174 (each lists the other pin
-	 * as a pulled-down input).  Drive both for now; the SDIO probe
-	 * result decides, then the wrong pin is dropped.
+	/* Combo PMU_EN (GPIO174 per the lksrc-asus DCT; the
+	 * asus89_tb_jb2 DCT's GPIO176 turned out to be the wrong pin —
+	 * the chip only enumerates with 174 driven) and RST (GPIO225):
+	 * GPIO out, driven low.
 	 */
-	me173x_gpio_set_mode(176, 0);
-	me173x_gpio_pull_disable(176);
-	me173x_gpio_set_dir_out(176);
-	me173x_gpio_set_out(176, 0);
 	me173x_gpio_set_mode(174, 0);
 	me173x_gpio_pull_disable(174);
 	me173x_gpio_set_dir_out(174);
@@ -589,7 +584,6 @@ static void me173x_combo_power_on(void)
 	 * (already driven by pin setup), PMU high, then RST high.
 	 */
 	/* Re-entrant: always start from PMU low + RST low (vendor step 4). */
-	me173x_gpio_set_out(176, 0);
 	me173x_gpio_set_out(174, 0);
 	me173x_gpio_set_out(225, 0);
 	msleep(100); /* DFT_LDO_STABLE_TIME */
@@ -630,8 +624,7 @@ static void me173x_combo_power_on(void)
 	}
 	msleep(100); /* DFT_RTC_STABLE_TIME */
 	msleep(10); /* DFT_OFF_STABLE_TIME */
-	me173x_gpio_set_out(176, 1); /* PMU high (both candidate pins, see setup) */
-	me173x_gpio_set_out(174, 1);
+	me173x_gpio_set_out(174, 1); /* PMU high */
 	msleep(30); /* DFT_RST_STABLE_TIME */
 	me173x_gpio_set_out(225, 1); /* RST high */
 	msleep(30); /* DFT_ON_STABLE_TIME */
@@ -771,6 +764,30 @@ static int me173x_msdc_init_work_sdio(void *data)
 		if (f)
 			pr_info("me173x-msdc-sdio: func %u vendor=0x%04x device=0x%04x class=0x%x\n",
 				f->num, f->vendor, f->device, f->class);
+	}
+	/* Raw CCCR (fn0) and FBR (fn1) dump via CMD52: verifies data
+	 * integrity at 4-bit/50MHz and gives the real vendor/device IDs
+	 * (the CIS tuple parse above reported ASCII-looking values).
+	 */
+	{
+		u8 v = 0;
+		int a, e;
+
+		for (a = 0; a < 0x10; a++) {
+			e = me173x_mmc_io_rw_direct(card, 0, 0, a, 0, &v);
+			pr_err("me173x-msdc-sdio: CCCR[%02x]=0x%02x err=%d\n",
+			       a, v, e);
+			if (e)
+				break;
+		}
+		for (a = 0; a < 0x10; a++) {
+			e = me173x_mmc_io_rw_direct(card, 0, 1,
+						    SDIO_FBR_BASE(1) + a, 0, &v);
+			pr_err("me173x-msdc-sdio: FBR1[%02x]=0x%02x err=%d\n",
+			       a, v, e);
+			if (e)
+				break;
+		}
 	}
 	/* SDIO combo is not a block disk; the modem core syncs with
 	 * it over the SDIO bus in later phases.  Nothing to register.

@@ -98,4 +98,14 @@ config ME173X_PWRAP
 	  for it).  Provides single-register read/write over WACS2
 	  and exports the RTC 32K clock for the combo chip.
 
+config ME173X_DORMANT
+	bool "ME173X SPM dormant timer ownership"
+	depends on ARCH_MEDIATEK && OF
+	help
+	  Built-in dormant-lite for the MT6589 SPM: periodically
+	  reprograms SPM_PCM_TIMER_VAL (GPT-counter based) so the
+	  bootloader-left stale compare never fires at the 32-bit
+	  GPT wrap (~330 s), which otherwise gates the CPU cluster
+	  and stops the tick for good.
+
 endmenu

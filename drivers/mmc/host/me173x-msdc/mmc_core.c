@@ -2189,6 +2189,12 @@ int me173x_mmc_sdio_set_block_size(struct sdio_func *func, unsigned blksz)
 	if (ret)
 		return ret;
 	func->cur_blksize = blksz;
+	/* This chip's FBR block-size readback is bogus (0x08), which
+	 * poisons func->max_blksize at enumeration and makes the
+	 * CMD53 helper compute 0 blocks for mid-size transfers.
+	 * Trust the size we just programmed instead.
+	 */
+	func->max_blksize = blksz;
 	return 0;
 }
 

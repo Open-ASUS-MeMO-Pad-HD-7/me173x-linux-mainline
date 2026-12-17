@@ -66,6 +66,7 @@
 
 /* MT6320 PMIC registers */
 #define PMIC_CHR_CON0		0x0000
+#define PMIC_CHR_CON23		0x002E
 #define PMIC_AUXADC_ADC0	0x0512
 #define PMIC_AUXADC_ADC11	0x0528
 #define PMIC_AUXADC_CON0	0x0540
@@ -919,6 +920,29 @@ static int me173x_battery_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, bat);
+
+	/*
+	 * The PMIC charger watchdog (CHRWDT) is armed by the
+	 * bootloader with a ~330 s timeout and expires into an
+	 * interrupt storm (the stock charger driver kicks it
+	 * every couple of seconds in its loop).  The PMIC's own
+	 * charger is unused here (the BQ24156 does the charging),
+	 * so disable the watchdog instead of kicking it.
+	 */
+	{
+		u16 chr_con23 = 0;
+
+		if (!me173x_pmic_read(bat, PMIC_CHR_CON23, &chr_con23)) {
+			dev_info(dev, "PMIC CHR_CON23=0x%04x TD=%u EN=%d WR=%d\n",
+				 chr_con23, chr_con23 & 0xf,
+				 !!(chr_con23 & BIT(4)), !!(chr_con23 & BIT(8)));
+			if (chr_con23 & BIT(4)) {
+				me173x_pmic_write(bat, PMIC_CHR_CON23,
+						  chr_con23 & ~BIT(4));
+				dev_info(dev, "PMIC CHRWDT disabled\n");
+			}
+		}
+	}
 
 	psy_cfg.drv_data = bat;
 	bat->bat_psy = devm_power_supply_register(dev, &me173x_bat_desc,

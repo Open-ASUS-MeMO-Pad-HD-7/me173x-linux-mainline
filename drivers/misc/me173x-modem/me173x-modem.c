@@ -139,31 +139,52 @@ static int me173x_hif_poll_rx(struct device *dev, const char *tag)
  * STP-SDIO TX path always does this dance around the FIFO write;
  * without it the chip ignores CTDR traffic.
  */
+/*
+ * Ownership hand-shake, same protocol as the WLAN HIF on this chip
+ * (nicpmSetDriverOwn/nicpmSetFirmOwn): to write the TX FIFO the host
+ * needs driver ownership.  Writing FW_OWN_REQ_CLR asks the firmware
+ * to hand the bus back; CHLPCR bit8 reads 1 (and CHISR raises
+ * FW_OWN_BACK_INT) once ownership is transferred.  The CLR request
+ * is re-issued periodically while waiting, like the vendor loop.
+ * Release writes FW_OWN_REQ_SET and checks bit8 drops to 0.
+ */
 static int me173x_hif_own_acquire(struct device *dev)
 {
-	u32 chisr = 0, ctfsr = 0, chlpcr = 0;
+	u32 chisr = 0, chlpcr = 0, ctfsr = 0;
 	unsigned int j;
 	bool found = false;
 	int ret = -ETIMEDOUT;
 
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &chlpcr);
 	if (!ret) {
-		chlpcr |= ME173X_CHLPCR_FW_OWN_REQ_SET;
+		chlpcr |= ME173X_CHLPCR_FW_OWN_REQ_CLR;
 		ret = me173x_sdio_writel(1, ME173X_HIF_CHLPCR, chlpcr);
 	}
-	dev_info(dev, "own-set CHLPCR=0x%08x write ret=%d\n", chlpcr, ret);
+	dev_info(dev, "own-clr CHLPCR=0x%08x write ret=%d\n", chlpcr, ret);
 	for (j = 0; j < 200; j++) {
+		ret = me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &chlpcr);
+		if (ret)
+			break;
 		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &chisr);
 		if (ret)
 			break;
-		if (chisr & ME173X_CHISR_FW_OWN_BACK) {
+		if (j == 0)
+			dev_info(dev, "own poll0 CHLPCR=0x%08x CHISR=0x%08x\n",
+				 chlpcr, chisr);
+		if ((chlpcr & ME173X_CHLPCR_FW_OWN_REQ_SET) ||
+		    (chisr & ME173X_CHISR_FW_OWN_BACK)) {
 			found = true;
 			break;
 		}
+		if (j % 50 == 49) {
+			u32 v = chlpcr | ME173X_CHLPCR_FW_OWN_REQ_CLR;
+
+			me173x_sdio_writel(1, ME173X_HIF_CHLPCR, v);
+		}
 		msleep(5);
 	}
-	dev_info(dev, "own-acquire found=%d CHISR=0x%08x polls=%u\n",
-		 found, chisr, j);
+	dev_info(dev, "own-acquire found=%d CHLPCR=0x%08x CHISR=0x%08x polls=%u\n",
+		 found, chlpcr, chisr, j);
 	me173x_sdio_readl(1, ME173X_HIF_CTFSR, &ctfsr);
 	dev_info(dev, "CTFSR after own-acquire=0x%08x\n", ctfsr);
 	return found ? 0 : -ETIMEDOUT;
@@ -172,9 +193,12 @@ static int me173x_hif_own_acquire(struct device *dev)
 static void me173x_hif_own_release(struct device *dev)
 {
 	u32 reg = 0;
-	int ret = me173x_sdio_writel(1, ME173X_HIF_CHLPCR,
-				     ME173X_CHLPCR_FW_OWN_REQ_CLR);
+	int ret = me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &reg);
 
+	if (!ret) {
+		reg |= ME173X_CHLPCR_FW_OWN_REQ_SET;
+		ret = me173x_sdio_writel(1, ME173X_HIF_CHLPCR, reg);
+	}
 	me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &reg);
 	dev_info(dev, "own-release ret=%d CHLPCR=0x%08x\n", ret, reg);
 }

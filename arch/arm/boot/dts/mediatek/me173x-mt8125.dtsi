@@ -152,12 +152,21 @@
 		compatible = "simple-bus";
 		ranges;
 
+		/*
+		 * Disabled: the GPT counters wrap at ~330 s uptime
+		 * (started by the bootloader) and the machine dies at
+		 * that moment in every boot even with the arch
+		 * sched_clock in use.  The arch timer covers
+		 * clockevent duty, the arch counter covers
+		 * clocksource/sched_clock, so GPT duty is unneeded.
+		 */
 		timer: timer@10008000 {
 			compatible = "mediatek,mt6577-timer";
 			reg = <0x10008000 0x80>;
 			interrupts = <GIC_SPI 113 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&system_clk>, <&rtc_clk>;
 			clock-names = "system-clk", "rtc-clk";
+			status = "disabled";
 		};
 
 		sysirq: interrupt-controller@10200100 {

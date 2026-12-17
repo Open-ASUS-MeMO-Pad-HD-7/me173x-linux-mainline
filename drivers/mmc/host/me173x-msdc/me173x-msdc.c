@@ -539,11 +539,20 @@ static int me173x_combo_pins_setup(struct device *dev)
 		me173x_gpio_pull_enable(pin, 1);
 	}
 
-	/* Combo PMU_EN (GPIO176) and RST (GPIO225): GPIO out, driven low. */
+	/* Combo PMU_EN and RST (GPIO225): GPIO out, driven low.  The
+	 * two ASUS DCTs disagree on PMU_EN: asus89_tb_jb2 says GPIO176,
+	 * the lksrc-asus project says GPIO174 (each lists the other pin
+	 * as a pulled-down input).  Drive both for now; the SDIO probe
+	 * result decides, then the wrong pin is dropped.
+	 */
 	me173x_gpio_set_mode(176, 0);
 	me173x_gpio_pull_disable(176);
 	me173x_gpio_set_dir_out(176);
 	me173x_gpio_set_out(176, 0);
+	me173x_gpio_set_mode(174, 0);
+	me173x_gpio_pull_disable(174);
+	me173x_gpio_set_dir_out(174);
+	me173x_gpio_set_out(174, 0);
 	me173x_gpio_set_mode(225, 0);
 	me173x_gpio_pull_disable(225);
 	me173x_gpio_set_dir_out(225);
@@ -581,6 +590,7 @@ static void me173x_combo_power_on(void)
 	 */
 	/* Re-entrant: always start from PMU low + RST low (vendor step 4). */
 	me173x_gpio_set_out(176, 0);
+	me173x_gpio_set_out(174, 0);
 	me173x_gpio_set_out(225, 0);
 	msleep(100); /* DFT_LDO_STABLE_TIME */
 	/* Mirror the vendor sequence and read back the PMIC rail-status
@@ -620,14 +630,17 @@ static void me173x_combo_power_on(void)
 	}
 	msleep(100); /* DFT_RTC_STABLE_TIME */
 	msleep(10); /* DFT_OFF_STABLE_TIME */
-	me173x_gpio_set_out(176, 1); /* PMU high */
+	me173x_gpio_set_out(176, 1); /* PMU high (both candidate pins, see setup) */
+	me173x_gpio_set_out(174, 1);
 	msleep(30); /* DFT_RST_STABLE_TIME */
 	me173x_gpio_set_out(225, 1); /* RST high */
 	msleep(30); /* DFT_ON_STABLE_TIME */
 	msleep(1000); /* ROM settle before SDIO enumeration */
-	pr_err("me173x-msdc-sdio: PMU176 dout=%u RST225 dout=%u (after power on)\n",
+	pr_err("me173x-msdc-sdio: PMU176 dout=%u PMU174 dout=%u RST225 dout=%u (after power on)\n",
 	       (readl(me173x_gpio0_base + 0x800 +
 		      (176 / 16) * 16) >> (176 % 16)) & 1,
+	       (readl(me173x_gpio0_base + 0x800 +
+		      (174 / 16) * 16) >> (174 % 16)) & 1,
 	       (readl(me173x_gpio0_base + 0x800 +
 		      (225 / 16) * 16) >> (225 % 16)) & 1);
 	/* Read the confirmed MSDC3 DIN pins and host clock gate state. */

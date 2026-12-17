@@ -481,52 +481,47 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* Fresh-FIFO tests, in FIFO-budget order:
-	 *  A: no ownership dance at all, PATCH_ADDRESS_CMD padded
-	 *     to 512 via CMD53 (the no-acquire variant was never
-	 *     tested on a clean FIFO).
-	 *  B: vendor-style full 2560-byte entry via CMD52 byte loop
-	 *     (stp_sdio always writes ENTRY_SIZE; maybe the HIF only
-	 *     commits a packet on a full entry transfer).
-	 *  C: FIFO fill probe - push zero bytes until the chip
-	 *     errors, which reveals the effective FIFO depth and
-	 *     whether anything is consuming it.
+	/* FRAG0-first test: the ROM patch loader may only answer
+	 * patch fragment commands, and only as the very first packet
+	 * it ever sees.  Send fragment 0 of mt6628_patch_e2_hdr.bin
+	 * (correct [01][01][len_lo][len_hi][flag] header, CMD52) and
+	 * watch for WMT_PATCH_EVT {02,01,01,00,00}.
 	 */
 	{
-		static const u8 patch_addr_cmd[] = {
-			0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
-			0xD4, 0x01, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x00,
-			0xff, 0xff, 0xff, 0xff
-		};
-		unsigned int j;
-		int ret2;
+		const struct firmware *pfw = NULL;
+		u8 *frag = NULL;
+		int pfw_ret;
 
-		ret = me173x_stp_send_wmt(dev, patch_addr_cmd,
-					  sizeof(patch_addr_cmd),
-					  ME173X_STP_SDIO_BLK_SIZE,
-					  false, false, true);
-		dev_info(dev, "A-noacquire send ret=%d\n", ret);
-		me173x_hif_sample(dev, "A-noacquire", 20, 50);
-		ret = me173x_hif_poll_rx_owned(dev, "A-noacquire");
-		dev_info(dev, "A-noacquire owned-rx ret=%d\n", ret);
-		me173x_hif_blind_read(dev, "A-noacquire");
-
-		ret = me173x_stp_send_wmt(dev, patch_addr_cmd,
-					  sizeof(patch_addr_cmd),
-					  2560, true, false, false);
-		dev_info(dev, "B-entry2560 send ret=%d\n", ret);
-		me173x_hif_sample(dev, "B-entry2560", 20, 50);
-		ret = me173x_hif_poll_rx_owned(dev, "B-entry2560");
-		dev_info(dev, "B-entry2560 owned-rx ret=%d\n", ret);
-		me173x_hif_blind_read(dev, "B-entry2560");
-
-		for (j = 0; j < 4096; j++) {
-			ret2 = me173x_sdio_writeb(1, ME173X_HIF_CTDR, 0x00);
-			if (ret2)
-				break;
+		pfw_ret = request_firmware(&pfw, ME173X_MODEM_FW_PATCH, dev);
+		if (pfw_ret || !pfw || pfw->size <= 28 + 1000) {
+			dev_err(dev, "patch fw for fragment: ret=%d\n", pfw_ret);
+			goto frag_out;
 		}
-		dev_info(dev, "C-fill zeros accepted=%u ret=%d\n", j, ret2);
-		me173x_hif_sample(dev, "C-fill", 10, 100);
+		frag = kmalloc(5 + 1000, GFP_KERNEL);
+		if (!frag)
+			goto frag_out;
+		{
+			unsigned int cmdlen = 1 + 1000;
+
+			frag[0] = 0x01;
+			frag[1] = 0x01;
+			frag[2] = cmdlen & 0xff;
+			frag[3] = (cmdlen >> 8) & 0xff;
+			frag[4] = 0x01; /* WMT_PATCH_FRAG_1ST */
+			memcpy(frag + 5, pfw->data + 28, 1000);
+		}
+		ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
+					  ME173X_STP_SDIO_BLK_SIZE,
+					  true, false, false);
+		dev_info(dev, "FRAG0-first send ret=%d\n", ret);
+		me173x_hif_sample(dev, "frag0-first", 30, 100);
+		ret = me173x_hif_poll_rx_owned(dev, "frag0-first");
+		dev_info(dev, "FRAG0-first owned-rx ret=%d\n", ret);
+		me173x_hif_blind_read(dev, "frag0-first");
+		kfree(frag);
+frag_out:
+		if (pfw)
+			release_firmware(pfw);
 	}
 
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);

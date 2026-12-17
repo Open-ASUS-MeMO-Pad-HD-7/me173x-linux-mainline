@@ -41,6 +41,15 @@
 #define ME173X_HIF_CHIER	0x0014
 #define ME173X_HIF_CTFSR	0x0020
 #define ME173X_HIF_CRPLR	0x0024
+#define ME173X_HIF_CTDR		0x0018
+#define ME173X_HIF_CRDR		0x001c
+
+/* CHISR bits */
+#define ME173X_CHISR_RX_DONE	BIT(1)
+#define ME173X_CHISR_RX_LEN(reg)	((reg) >> 16)
+
+/* STP task indices (match the vendor planning: BT/FM/GPS/WIFI/WMT) */
+#define ME173X_STP_TYPE_WMT	4
 
 /* CHLPCR bits */
 #define ME173X_CHLPCR_FW_INT_EN	BIT(0)
@@ -157,6 +166,77 @@ static int me173x_modem_work(void *data)
 	dev_info(dev, "HIF CHLPCR readback=0x%08x err=%d\n", reg, ret);
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
+
+	/* First STP exchange: WMT_QUERY_STP over the HIF FIFO windows.
+	 * Frame: 4-byte HIF header (length LE16 + reserved) followed by
+	 * the STP packet (0x80, type<<4|len_hi, len_lo, 0x00, payload,
+	 * 0x00 0x00), written byte-wise to the CTDR window; the reply
+	 * is read byte-wise from CRDR when CHISR reports RX_DONE.
+	 */
+	{
+		static const u8 query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
+		u8 pkt[4 + 4 + sizeof(query) + 2];
+		unsigned int stp_len = 4 + sizeof(query) + 2;
+		unsigned int total = 4 + stp_len;
+		unsigned int j, rx_len;
+		u8 *rxbuf = NULL;
+
+		pkt[0] = stp_len & 0xff;
+		pkt[1] = (stp_len >> 8) & 0xff;
+		pkt[2] = 0;
+		pkt[3] = 0;
+		pkt[4] = 0x80;
+		pkt[5] = (ME173X_STP_TYPE_WMT << 4) | ((sizeof(query) >> 8) & 0x0f);
+		pkt[6] = sizeof(query) & 0xff;
+		pkt[7] = 0x00;
+		memcpy(pkt + 8, query, sizeof(query));
+		pkt[8 + sizeof(query)] = 0x00;
+		pkt[8 + sizeof(query) + 1] = 0x00;
+
+		ret = me173x_sdio_readl(1, ME173X_HIF_CTFSR, &reg);
+		dev_info(dev, "HIF CTFSR before TX=0x%08x err=%d\n", reg, ret);
+
+		for (j = 0; j < total; j++) {
+			ret = me173x_sdio_writeb(1, ME173X_HIF_CTDR, pkt[j]);
+			if (ret) {
+				dev_err(dev, "CTDR write byte %u failed %d\n",
+					j, ret);
+				break;
+			}
+		}
+		dev_info(dev, "STP QUERY_STP TX %u bytes ret=%d\n", total, ret);
+
+		rx_len = 0;
+		reg = 0;
+		for (j = 0; j < 200; j++) {
+			ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
+			if (ret)
+				break;
+			if (reg & ME173X_CHISR_RX_DONE) {
+				rx_len = ME173X_CHISR_RX_LEN(reg);
+				break;
+			}
+			msleep(10);
+		}
+		dev_info(dev, "CHISR poll done reg=0x%08x err=%d rx_len=%u\n",
+			 reg, ret, rx_len);
+
+		if (rx_len && rx_len <= 4096) {
+			rxbuf = kmalloc(rx_len, GFP_KERNEL);
+			if (rxbuf) {
+				for (j = 0; j < rx_len; j++) {
+					ret = me173x_sdio_readb(1,
+								ME173X_HIF_CRDR,
+								&rxbuf[j]);
+					if (ret)
+						break;
+				}
+				dev_info(dev, "RX %u bytes ret=%d head=%8ph\n",
+					 rx_len, ret, rxbuf);
+				kfree(rxbuf);
+			}
+		}
+	}
 
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);
 	if (ret) {

@@ -42,6 +42,11 @@
 #define ME173X_HIF_CTFSR	0x0020
 #define ME173X_HIF_CRPLR	0x0024
 
+/* CHLPCR bits */
+#define ME173X_CHLPCR_FW_INT_EN	BIT(0)
+/* CHIER bits (mirror the CHISR positions) */
+#define ME173X_CHIER_INIT	(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(7))
+
 static struct completion me173x_modem_done;
 static struct task_struct *me173x_modem_task;
 
@@ -57,6 +62,20 @@ static int me173x_sdio_readl(unsigned int fn, unsigned int addr, u32 *val)
 	}
 	*val = (u32)b[0] | ((u32)b[1] << 8) | ((u32)b[2] << 16) |
 	       ((u32)b[3] << 24);
+	return 0;
+}
+
+static int me173x_sdio_writel(unsigned int fn, unsigned int addr, u32 val)
+{
+	u8 b[4];
+	int i, ret;
+
+	for (i = 0; i < 4; i++) {
+		b[i] = val >> (8 * i);
+		ret = me173x_sdio_writeb(fn, addr + i, b[i]);
+		if (ret)
+			return ret;
+	}
 	return 0;
 }
 
@@ -110,6 +129,34 @@ static int me173x_modem_work(void *data)
 		dev_info(dev, "HIF %s=0x%08x err=%d\n",
 			 regs[i].name, reg, ret);
 	}
+
+	/* HIF interrupt-path bring-up: enable the status bits we poll
+	 * (own-back, rx-done, tx-empty/threshold, fw-int indicator)
+	 * and set the firmware-interrupt enable in CHLPCR.  STP packet
+	 * traffic follows once this baseline is verified on chip.
+	 */
+	ret = me173x_sdio_readl(1, ME173X_HIF_CHIER, &reg);
+	if (!ret) {
+		reg |= ME173X_CHIER_INIT;
+		ret = me173x_sdio_writel(1, ME173X_HIF_CHIER, reg);
+	}
+	dev_info(dev, "HIF CHIER init ret=%d\n", ret);
+
+	ret = me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &reg);
+	if (!ret) {
+		reg |= ME173X_CHLPCR_FW_INT_EN;
+		reg &= ~BIT(8); /* no fw-own request: host owns the bus */
+		ret = me173x_sdio_writel(1, ME173X_HIF_CHLPCR, reg);
+	}
+	dev_info(dev, "HIF CHLPCR init ret=%d\n", ret);
+
+	msleep(1000);
+	ret = me173x_sdio_readl(1, ME173X_HIF_CHIER, &reg);
+	dev_info(dev, "HIF CHIER readback=0x%08x err=%d\n", reg, ret);
+	ret = me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &reg);
+	dev_info(dev, "HIF CHLPCR readback=0x%08x err=%d\n", reg, ret);
+	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
+	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);
 	if (ret) {

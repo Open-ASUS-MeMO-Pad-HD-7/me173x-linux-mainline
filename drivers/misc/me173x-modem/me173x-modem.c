@@ -119,6 +119,12 @@ static int me173x_hif_poll_rx(struct device *dev, const char *tag)
 	}
 	dev_info(dev, "%s CHISR=0x%08x rx_len=%u poll_ret=%d\n",
 		 tag, reg, rx_len, ret);
+	{
+		u32 crplr = 0;
+
+		me173x_sdio_readl(1, ME173X_HIF_CRPLR, &crplr);
+		dev_info(dev, "%s CRPLR=0x%08x\n", tag, crplr);
+	}
 	if (ret || !rx_len || rx_len > 4096)
 		return -ETIMEDOUT;
 
@@ -213,11 +219,12 @@ static void me173x_hif_own_release(struct device *dev)
  * the glue CMD53 helper needs cur_blksize set (fixed separately).
  */
 static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
-			       unsigned int len)
+			       unsigned int len, bool pad)
 {
 	unsigned int stp_len = len + 6;
 	unsigned int total = ME173X_STP_HIF_HDR_LEN + stp_len;
-	unsigned int padded = round_up(total, ME173X_STP_SDIO_BLK_SIZE);
+	unsigned int padded = pad ? round_up(total, ME173X_STP_SDIO_BLK_SIZE)
+				  : total;
 	u8 *pkt;
 	unsigned int j;
 	u32 reg = 0;
@@ -341,11 +348,11 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* STP resync, then the first real SDIO command of the vendor
-	 * multi-patch flow (WMT_PATCH_ADDRESS_CMD, which the chip ROM
-	 * must answer before any patch download), then QUERY_STP as a
-	 * second probe.  Each goes through own-acquire -> CTDR ->
-	 * own-release with a 2 s RX poll.
+	/* First real SDIO exchange: WMT_PATCH_ADDRESS_CMD (the ROM
+	 * must answer it before patch download).  No 0x7f resync:
+	 * in SDIO mode those bytes would be parsed as a bogus HIF
+	 * header by the chip.  Try the vendor-style 512-byte padded
+	 * block first, then the exact-length frame.
 	 */
 	{
 		static const u8 patch_addr_cmd[] = {
@@ -353,24 +360,22 @@ static int me173x_modem_work(void *data)
 			0xD4, 0x01, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x00,
 			0xff, 0xff, 0xff, 0xff
 		};
-		static const u8 query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
-		unsigned int j;
+		int attempt;
 
-		for (j = 0; j < 4; j++)
-			me173x_sdio_writeb(1, ME173X_HIF_CTDR, 0x7f);
-		msleep(100);
-		dev_info(dev, "STP resync sent\n");
+		for (attempt = 0; attempt < 2; attempt++) {
+			bool pad = attempt == 0;
 
-		ret = me173x_stp_send_wmt(dev, patch_addr_cmd,
-					  sizeof(patch_addr_cmd));
-		dev_info(dev, "PATCH_ADDR send ret=%d\n", ret);
-		ret = me173x_hif_poll_rx(dev, "patch-addr-rx");
-		dev_info(dev, "PATCH_ADDR rx ret=%d\n", ret);
-
-		ret = me173x_stp_send_wmt(dev, query, sizeof(query));
-		dev_info(dev, "QUERY_STP send ret=%d\n", ret);
-		ret = me173x_hif_poll_rx(dev, "query-rx");
-		dev_info(dev, "QUERY_STP rx ret=%d\n", ret);
+			ret = me173x_stp_send_wmt(dev, patch_addr_cmd,
+						  sizeof(patch_addr_cmd), pad);
+			dev_info(dev, "PATCH_ADDR(attempt %d pad=%d) send ret=%d\n",
+				 attempt, pad, ret);
+			ret = me173x_hif_poll_rx(dev, pad ? "patch-addr-pad" :
+						  "patch-addr-raw");
+			dev_info(dev, "PATCH_ADDR(attempt %d) rx ret=%d\n",
+				 attempt, ret);
+			if (!ret)
+				break;
+		}
 	}
 
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);

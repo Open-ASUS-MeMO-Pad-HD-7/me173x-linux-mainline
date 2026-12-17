@@ -876,6 +876,8 @@ static struct power_supply_desc me173x_usb_desc = {
 	.properties = me173x_usb_properties,
 	.num_properties = ARRAY_SIZE(me173x_usb_properties),
 	.get_property = me173x_usb_get_property,
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
 };
 
 static int me173x_battery_probe(struct platform_device *pdev)

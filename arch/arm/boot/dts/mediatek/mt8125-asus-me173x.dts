@@ -52,13 +52,15 @@
 		status = "okay";
 	};
 
-	kpd: keypad@10015000 {
-		compatible = "me173x,kpd";
-		reg = <0 0x10015000 0 0x20>, <0 0x10001000 0 0x1000>,
-		      <0 0x10003000 0 0x1000>;
-		interrupts = <GIC_SPI 129 IRQ_TYPE_EDGE_FALLING>;
-		wakeup-source;
-		status = "okay";
+	soc {
+		kpd: keypad@10015000 {
+			compatible = "me173x,kpd";
+			reg = <0x10015000 0x20>, <0x10001000 0x1000>,
+			      <0x10003000 0x1000>;
+			interrupts = <GIC_SPI 129 IRQ_TYPE_EDGE_FALLING>;
+			wakeup-source;
+			status = "okay";
+		};
 	};
 
 	virt-pci-host {

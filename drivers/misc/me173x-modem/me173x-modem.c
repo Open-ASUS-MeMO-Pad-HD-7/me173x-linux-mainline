@@ -138,6 +138,54 @@ static int me173x_hif_poll_rx(struct device *dev, const char *tag)
 	return ret ? ret : 0;
 }
 
+static int me173x_hif_own_acquire(struct device *dev);
+static void me173x_hif_own_release(struct device *dev);
+
+/* Poll for a reply while holding driver ownership, then read the
+ * packet byte-wise from CRDR (CMD52 pops the FIFO one byte at a
+ * time; the glue CMD53 byte-mode read path is unreliable).
+ */
+static int me173x_hif_poll_rx_owned(struct device *dev, const char *tag)
+{
+	u32 reg = 0, rx_len = 0;
+	u8 *rxbuf;
+	unsigned int j;
+	int ret;
+
+	ret = me173x_hif_own_acquire(dev);
+	if (ret) {
+		dev_info(dev, "%s owned-rx acquire ret=%d\n", tag, ret);
+		return ret;
+	}
+	for (j = 0; j < 200 && !rx_len; j++) {
+		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
+		if (ret)
+			break;
+		if (reg & ME173X_CHISR_RX_DONE)
+			rx_len = ME173X_CHISR_RX_LEN(reg);
+		else
+			msleep(10);
+	}
+	dev_info(dev, "%s owned CHISR=0x%08x rx_len=%u ret=%d\n",
+		 tag, reg, rx_len, ret);
+	if (rx_len && rx_len <= 4096) {
+		rxbuf = kmalloc(rx_len, GFP_KERNEL);
+		if (rxbuf) {
+			for (j = 0; j < rx_len; j++) {
+				ret = me173x_sdio_readb(1, ME173X_HIF_CRDR,
+							&rxbuf[j]);
+				if (ret)
+					break;
+			}
+			dev_info(dev, "%s RX %u bytes ret=%d head=%32ph\n",
+				 tag, rx_len, ret, rxbuf);
+			kfree(rxbuf);
+		}
+	}
+	me173x_hif_own_release(dev);
+	return rx_len ? 0 : -ETIMEDOUT;
+}
+
 /* Request HIF ownership from the firmware (CHLPCR FW_OWN_REQ_SET)
  * and wait for the hand-over (FW_OWN_BACK_INT in CHISR).  The vendor
  * STP-SDIO TX path always does this dance around the FIFO write;
@@ -243,7 +291,7 @@ static void me173x_hif_sample(struct device *dev, const char *tag,
  */
 static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
 			       unsigned int len, bool pad, bool acquire,
-			       bool hdr_len_includes_hdr)
+			       bool hdr_len_includes_hdr, bool use_cmd53)
 {
 	unsigned int stp_len = len + 6;
 	unsigned int total = ME173X_STP_HIF_HDR_LEN + stp_len;
@@ -270,12 +318,19 @@ static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
 	if (acquire)
 		me173x_hif_own_acquire(dev);
 
-	ret = me173x_sdio_write_fifo(1, ME173X_HIF_CTDR, pkt, padded);
+	if (use_cmd53) {
+		ret = me173x_sdio_write_fifo(1, ME173X_HIF_CTDR, pkt, padded);
+	} else {
+		for (j = 0; j < padded; j++) {
+			ret = me173x_sdio_writeb(1, ME173X_HIF_CTDR, pkt[j]);
+			if (ret)
+				break;
+		}
+	}
 	if (ret)
-		dev_err(dev, "CTDR fifo write %u bytes failed %d\n",
-			padded, ret);
-	dev_info(dev, "STP TX fifo %u bytes (valid %u) ret=%d\n",
-		 padded, total, ret);
+		dev_err(dev, "CTDR write %u bytes failed %d\n", padded, ret);
+	dev_info(dev, "STP TX %s %u bytes (valid %u) ret=%d\n",
+		 use_cmd53 ? "fifo" : "bytes", padded, total, ret);
 	kfree(pkt);
 	if (ret)
 		return ret;
@@ -355,6 +410,20 @@ static int me173x_modem_work(void *data)
 			 regs[i].name, v53, ret);
 	}
 
+	/* Make sure a previous test did not leave func1 interrupts
+	 * enabled in CCCR: with IEN set the chip holds the ownership
+	 * transfer pending (bit8 never rises) because the host MSDC
+	 * does not service in-band SDIO interrupts.
+	 */
+	{
+		u8 ien = 0xff;
+
+		ret = me173x_sdio_readb(0, 0x04, &ien);
+		if (!ret)
+			ret = me173x_sdio_writeb(0, 0x04, ien & ~BIT(1));
+		dev_info(dev, "CCCR IEN clear ret=%d (was 0x%02x)\n", ret, ien);
+	}
+
 	/* HIF interrupt-path bring-up: enable the status bits we poll
 	 * (own-back, rx-done, tx-empty/threshold, fw-int indicator)
 	 * and set the firmware-interrupt enable in CHLPCR.  STP packet
@@ -383,11 +452,10 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* Fresh-state end-to-end test: enable the func1 SDIO
-	 * interrupt in CCCR (vendor claim_irq does this), write CHIER
-	 * via one CMD53 transaction, then PATCH_ADDRESS_CMD through
-	 * the ownership dance.  Afterwards sample status for 3 s and
-	 * blind-read CRDR in case RX_DONE/CRPLR semantics differ.
+	/* PATCH_ADDRESS_CMD end-to-end test, two TX methods: CMD53
+	 * block FIFO write and CMD52 byte loop.  After each TX the
+	 * reply is polled while holding driver ownership (the RX
+	 * side may only present RX_DONE under host ownership).
 	 */
 	{
 		static const u8 patch_addr_cmd[] = {
@@ -395,35 +463,29 @@ static int me173x_modem_work(void *data)
 			0xD4, 0x01, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x00,
 			0xff, 0xff, 0xff, 0xff
 		};
-		u8 cccr_ien = 0;
-		u32 chier = cpu_to_le32(ME173X_CHIER_INIT);
-		u8 *rxb;
+		static const struct {
+			const char *tag;
+			bool cmd53;
+		} attempts[] = {
+			{ "cmd53", true },
+			{ "cmd52", false },
+		};
+		unsigned int a;
 
-		ret = me173x_sdio_readb(0, 0x04, &cccr_ien);
-		dev_info(dev, "CCCR IEN before=0x%02x ret=%d\n", cccr_ien, ret);
-		ret = me173x_sdio_writeb(0, 0x04, cccr_ien | BIT(1));
-		dev_info(dev, "CCCR IEN set func1 ret=%d\n", ret);
-
-		ret = me173x_sdio_write(1, ME173X_HIF_CHIER, &chier, 4);
-		dev_info(dev, "CHIER via CMD53 ret=%d\n", ret);
-		msleep(200);
-
-		ret = me173x_stp_send_wmt(dev, patch_addr_cmd,
-					  sizeof(patch_addr_cmd), true, true,
-					  false);
-		dev_info(dev, "PATCH_ADDR send ret=%d\n", ret);
-		me173x_hif_sample(dev, "patch-addr", 60, 50);
-
-		rxb = kmalloc(64, GFP_KERNEL);
-		if (rxb) {
-			ret = me173x_sdio_read_fifo(1, ME173X_HIF_CRDR,
-						    rxb, 64);
-			dev_info(dev, "blind CRDR64 ret=%d head=%64ph\n",
-				 ret, rxb);
-			kfree(rxb);
+		for (a = 0; a < ARRAY_SIZE(attempts); a++) {
+			ret = me173x_stp_send_wmt(dev, patch_addr_cmd,
+						  sizeof(patch_addr_cmd),
+						  true, true, false,
+						  attempts[a].cmd53);
+			dev_info(dev, "%s PATCH_ADDR send ret=%d\n",
+				 attempts[a].tag, ret);
+			me173x_hif_sample(dev, attempts[a].tag, 20, 50);
+			ret = me173x_hif_poll_rx_owned(dev, attempts[a].tag);
+			dev_info(dev, "%s owned-rx ret=%d\n",
+				 attempts[a].tag, ret);
+			if (!ret)
+				break;
 		}
-		ret = me173x_hif_poll_rx(dev, "patch-addr");
-		dev_info(dev, "PATCH_ADDR rx ret=%d\n", ret);
 	}
 
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);

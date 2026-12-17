@@ -327,7 +327,13 @@ static int __init mtk_gpt_init(struct device_node *node)
 			      node->name, timer_of_rate(&to), 300, 32,
 			      clocksource_mmio_readl_up);
 	gpt_sched_reg = timer_of_base(&to) + GPT_CNT_REG(TIMER_CLK_SRC);
-	sched_clock_register(mtk_gpt_read_sched_clock, 32, timer_of_rate(&to));
+	/* No GPT sched_clock_register(): the 32-bit GPT counter wraps
+	 * every ~330 s and, at equal rate, registering it here replaces
+	 * the 56-bit arch counter sched_clock.  Between the counter
+	 * wrap (started by the bootloader, ~1.5 s before the kernel)
+	 * and the next sched_clock_poll update, sched_clock() reads
+	 * ~330 s in the future and the machine dies at ~328 s uptime
+	 * in every boot.  The arch counter is the right source. */
 
 	/* Configure clock event */
 	mtk_gpt_setup(&to, TIMER_CLK_EVT, GPT_CTRL_OP_REPEAT);

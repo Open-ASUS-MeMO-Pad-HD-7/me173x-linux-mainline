@@ -43,22 +43,11 @@ static int me173x_spm_dvfs_set(struct me173x_spm_reg *reg, unsigned int level)
 	udelay(5);
 	pr_err("me173x-spm: dvfs written, polling ack\n");
 
-	/* Diagnostic: log ACK readbacks and cap the poll at the
-	 * vendor retry count (100) instead of 2000.  The tablet
-	 * froze right after the "polling ack" line at ~310 s uptime
-	 * in every boot; this shows whether the ACK ever arrives
-	 * and whether the poll itself is where it dies.
-	 */
-	for (retry = 0; retry < 100; retry++) {
-		v = readl(con);
-		if (retry < 3 || (v & (1u << 31)))
-			pr_err("me173x-spm: poll try %d con=0x%08x\n",
-			       retry, v);
-		if (v & (1u << 31))
+	for (retry = 0; retry < 2000; retry++) {
+		if (readl(con) & (1u << 31))
 			return 0;
 		udelay(5);
 	}
-	pr_err("me173x-spm: ack timeout after 100 tries\n");
 	return -ETIMEDOUT;
 }
 

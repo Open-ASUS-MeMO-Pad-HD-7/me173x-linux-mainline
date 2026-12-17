@@ -24,5 +24,12 @@ int me173x_sdio_read(unsigned int fn, unsigned int addr, void *buf,
 		     int count);
 int me173x_sdio_write(unsigned int fn, unsigned int addr,
 		      const void *buf, int count);
+/* FIFO-window transfers: address does not increment (each byte
+ * pushes/pops the hardware FIFO at addr), as used by the STP HIF
+ * CTDR/CRDR windows.  Implemented via CMD53 byte/block mode. */
+int me173x_sdio_read_fifo(unsigned int fn, unsigned int addr, void *buf,
+			  int count);
+int me173x_sdio_write_fifo(unsigned int fn, unsigned int addr,
+			   const void *buf, int count);
 
 #endif /* _LINUX_SOC_MEDIATEK_ME173X_SDIO_H */

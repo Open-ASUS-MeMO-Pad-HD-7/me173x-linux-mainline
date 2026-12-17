@@ -806,6 +806,10 @@ extern int me173x_mmc_sdio_memcpy_fromio(struct sdio_func *func,
 extern int me173x_mmc_sdio_memcpy_toio(struct sdio_func *func,
 				       unsigned int addr, void *src,
 				       int count);
+extern int me173x_mmc_sdio_readsb(struct sdio_func *func, void *dst,
+				  unsigned int addr, int count);
+extern int me173x_mmc_sdio_writesb(struct sdio_func *func,
+				   unsigned int addr, void *src, int count);
 
 static struct mmc_card *me173x_sdio_card(void)
 {
@@ -898,6 +902,34 @@ int me173x_sdio_write(unsigned int fn, unsigned int addr,
 					   (void *)buf, count) ? -EIO : 0;
 }
 EXPORT_SYMBOL_GPL(me173x_sdio_write);
+
+int me173x_sdio_read_fifo(unsigned int fn, unsigned int addr, void *buf,
+			  int count)
+{
+	struct mmc_card *card = me173x_sdio_card();
+
+	if (!card)
+		return -ENODEV;
+	if (fn == 0 || fn > SDIO_MAX_FUNCS || !card->io_func[fn - 1])
+		return -ENODEV;
+	return me173x_mmc_sdio_readsb(card->io_func[fn - 1], buf, addr,
+				      count) ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(me173x_sdio_read_fifo);
+
+int me173x_sdio_write_fifo(unsigned int fn, unsigned int addr,
+			   const void *buf, int count)
+{
+	struct mmc_card *card = me173x_sdio_card();
+
+	if (!card)
+		return -ENODEV;
+	if (fn == 0 || fn > SDIO_MAX_FUNCS || !card->io_func[fn - 1])
+		return -ENODEV;
+	return me173x_mmc_sdio_writesb(card->io_func[fn - 1], addr,
+				       (void *)buf, count) ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(me173x_sdio_write_fifo);
 
 static int me173x_msdc_init_work(void *data)
 {

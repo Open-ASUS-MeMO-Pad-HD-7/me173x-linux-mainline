@@ -131,11 +131,7 @@ static int me173x_hif_poll_rx(struct device *dev, const char *tag)
 	rxbuf = kmalloc(rx_len, GFP_KERNEL);
 	if (!rxbuf)
 		return -ENOMEM;
-	for (j = 0; j < rx_len; j++) {
-		ret = me173x_sdio_readb(1, ME173X_HIF_CRDR, &rxbuf[j]);
-		if (ret)
-			break;
-	}
+	ret = me173x_sdio_read_fifo(1, ME173X_HIF_CRDR, rxbuf, rx_len);
 	dev_info(dev, "%s RX %u bytes ret=%d head=%16ph\n",
 		 tag, rx_len, ret, rxbuf);
 	kfree(rxbuf);
@@ -244,14 +240,11 @@ static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
 
 	me173x_hif_own_acquire(dev);
 
-	for (j = 0; j < padded; j++) {
-		ret = me173x_sdio_writeb(1, ME173X_HIF_CTDR, pkt[j]);
-		if (ret) {
-			dev_err(dev, "CTDR write byte %u failed %d\n", j, ret);
-			break;
-		}
-	}
-	dev_info(dev, "STP TX padded %u bytes (valid %u) ret=%d\n",
+	ret = me173x_sdio_write_fifo(1, ME173X_HIF_CTDR, pkt, padded);
+	if (ret)
+		dev_err(dev, "CTDR fifo write %u bytes failed %d\n",
+			padded, ret);
+	dev_info(dev, "STP TX fifo %u bytes (valid %u) ret=%d\n",
 		 padded, total, ret);
 	kfree(pkt);
 	if (ret)

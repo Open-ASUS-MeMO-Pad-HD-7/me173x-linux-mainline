@@ -230,7 +230,7 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 			if (gpt) {
 				dev_info(dev, "GPT IRQ_EN=0x%08x ACK=0x%08x\n",
 					 readl(gpt + 0x00), readl(gpt + 0x08));
-				for (ch = 1; ch <= 5; ch++)
+				for (ch = 0; ch <= 7; ch++)
 					dev_info(dev, "GPT ch%u CTRL=0x%08x CLK=0x%08x CNT=0x%08x CMP=0x%08x\n",
 						 ch,
 						 readl(gpt + 0x10 * ch),

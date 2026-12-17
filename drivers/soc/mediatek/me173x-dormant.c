@@ -58,10 +58,18 @@ static void me173x_dormant_reprogram(struct me173x_dormant *dorm)
 	 * reached.  Refreshed every 30 s.
 	 */
 	u32 val = (u32)(ME173X_DORMANT_AHEAD_S * ME173X_GPT_RATE_HZ);
+	unsigned int ch;
 
-	writel(ME173X_GPT_CTRL_OP_FREERUN | ME173X_GPT_CTRL_CLEAR |
-	       ME173X_GPT_CTRL_ENABLE,
-	       dorm->gpt_base + ME173X_GPT_CTRL_CH4);
+	/* Restart every GPT channel counter (preserve mode/enable):
+	 * whichever channel the bootloader/UEFI left running, its
+	 * wrap must never be reached.  Channel 0 CTRL aliases the
+	 * global IRQ_EN register, so start from channel 1. */
+	for (ch = 1; ch <= 7; ch++) {
+		u32 ctrl = readl(dorm->gpt_base + 0x10 * ch);
+
+		writel(ctrl | ME173X_GPT_CTRL_CLEAR,
+		       dorm->gpt_base + 0x10 * ch);
+	}
 	readl(dorm->gpt_base + ME173X_GPT_CTRL_CH4);
 	writel(val, dorm->spm_base + ME173X_SPM_PCM_TIMER_VAL);
 	readl(dorm->spm_base + ME173X_SPM_PCM_TIMER_VAL);

@@ -140,6 +140,8 @@ struct me173x_battery {
 	u32 last_log_mv;
 	int last_log_percent;
 	int last_log_status;
+	u16 last_int_status1;
+	u16 last_chr_con23;
 };
 
 /* ----- PMIC (MT6320) access via pwrap ----- */
@@ -590,8 +592,16 @@ static void me173x_battery_service(struct me173x_battery *bat)
 
 	/* Keep the bootloader-armed PMIC charger watchdog off. */
 	{
-		u16 chr_con23 = 0;
+		u16 chr_con23 = 0, int_sta1 = 0;
 
+		me173x_pmic_read(bat, PMIC_INT_STATUS1, &int_sta1);
+		if (int_sta1 != bat->last_int_status1) {
+			dev_info(bat->dev, "PMIC INT_STATUS1 0x%04x -> 0x%04x\n",
+				 bat->last_int_status1, int_sta1);
+			bat->last_int_status1 = int_sta1;
+		}
+		if (!me173x_pmic_read(bat, PMIC_CHR_CON23, &chr_con23))
+			bat->last_chr_con23 = chr_con23;
 		if (!me173x_pmic_read(bat, PMIC_CHR_CON23, &chr_con23) &&
 		    (chr_con23 & BIT(4))) {
 			me173x_pmic_write(bat, PMIC_CHR_CON23,

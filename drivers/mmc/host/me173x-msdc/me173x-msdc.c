@@ -587,6 +587,7 @@ static void me173x_combo_power_on(void)
 	{
 		int tries, ret = -ENODEV;
 		u32 status0 = 0, status1 = 0, pgstatus = 0;
+		u32 analog0 = 0, analog0_new = 0;
 
 		for (tries = 0; tries < 40 && !me173x_pwrap_ready(); tries++)
 			msleep(50);
@@ -595,10 +596,24 @@ static void me173x_combo_power_on(void)
 			if (!me173x_pwrap_read(0x013e, &status0) &&
 			    !me173x_pwrap_read(0x0140, &status1))
 				me173x_pwrap_read(0x0142, &pgstatus);
+			/* Test the VRF28 LDO hypothesis: ANALDO_CON0 (0x0400)
+			 * bit12 is PMIC_RG_VRF28_EN (upmu_set_rg_vrf28_en).
+			 * STATUS0 showed VRF28/VRF18 off at boot; enable
+			 * VRF28 read-modify-write and re-read the status.
+			 */
+			if (!me173x_pwrap_read(0x0400, &analog0)) {
+				analog0_new = analog0 | BIT(12);
+				me173x_pwrap_write(0x0400, analog0_new);
+				msleep(20);
+				me173x_pwrap_read(0x013e, &status0);
+				me173x_pwrap_read(0x0400, &analog0_new);
+			}
 		}
 		pr_err("me173x-msdc-sdio: RTC 32K export ret=%d\n", ret);
 		pr_err("me173x-msdc-sdio: PMIC STATUS0=0x%04x STATUS1=0x%04x PGSTATUS=0x%04x (VRF28/18, VTCXO, VIO18, VGPx, VIO28)\n",
 		       status0, status1, pgstatus);
+		pr_err("me173x-msdc-sdio: PMIC VRF28 enable ANALDO_CON0=0x%04x -> readback=0x%04x\n",
+		       analog0, analog0_new);
 	}
 	msleep(100); /* DFT_RTC_STABLE_TIME */
 	msleep(10); /* DFT_OFF_STABLE_TIME */
@@ -606,7 +621,7 @@ static void me173x_combo_power_on(void)
 	msleep(30); /* DFT_RST_STABLE_TIME */
 	me173x_gpio_set_out(225, 1); /* RST high */
 	msleep(30); /* DFT_ON_STABLE_TIME */
-	msleep(300); /* ROM settle before SDIO enumeration */
+	msleep(1000); /* ROM settle before SDIO enumeration */
 	pr_err("me173x-msdc-sdio: PMU176 dout=%u RST225 dout=%u (after power on)\n",
 	       (readl(me173x_gpio0_base + 0x800 +
 		      (176 / 16) * 16) >> (176 % 16)) & 1,

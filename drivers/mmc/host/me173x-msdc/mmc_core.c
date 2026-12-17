@@ -915,6 +915,32 @@ static int mmc_send_io_op_cond(struct mmc_host *host, u32 ocr, u32 *rocr)
     cmd.retries = CMD_RETRIES;
     cmd.timeout = CMD_TIMEOUT;
 
+    /* MSDC3 probe: try CMD5 on both response latch edges.  A card
+     * answering on the wrong edge shows up here directly, instead
+     * of a bare timeout being indistinguishable from a silent chip.
+     */
+    if (ocr == 0 && host->id == 3) {
+        u32 base = host->base;
+        u32 orig_edge = 0, edge;
+        int attempt;
+
+        MSDC_GET_FIELD(MSDC_IOCON, MSDC_IOCON_RSPL, orig_edge);
+        for (attempt = 0; attempt < 2; attempt++) {
+            edge = (attempt == 0) ? orig_edge : (orig_edge ^ 1);
+            MSDC_SET_FIELD(MSDC_IOCON, MSDC_IOCON_RSPL, edge);
+            err = mmc_cmd(host, &cmd);
+            printf("[SD%d] CMD5 probe edge=%u err=%d resp=0x%x\n",
+                   host->id, edge, err, cmd.resp[0]);
+            if (!err)
+                break;
+        }
+        if (err)
+            MSDC_SET_FIELD(MSDC_IOCON, MSDC_IOCON_RSPL, orig_edge);
+        if (rocr)
+            *rocr = cmd.resp[0];
+        return err;
+    }
+
     for (i = 100; i; i--) {
         err = mmc_cmd(host, &cmd);
         if (err)

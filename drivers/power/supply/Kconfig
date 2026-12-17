@@ -768,6 +768,19 @@ config CHARGER_PM8916_LBC
 	  To compile this driver as module, choose M here: the
 	  module will be called pm8916_lbc.
 
+config BATTERY_ME173X
+	tristate "ME173X battery charger (BQ24156) and monitor"
+	depends on OF
+	help
+	  Say Y here if you want battery monitoring and charging on
+	  ASUS MeMO Pad HD 7 (ME173X): TI BQ24156 charger on I2C4
+	  (charge current programmable via DT charge-current-ma)
+	  plus MT6320 AUXADC battery voltage/capacity reporting
+	  through the power_supply class.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called me173x-battery.
+
 config CHARGER_BQ2415X
 	tristate "TI BQ2415x battery charger driver"
 	depends on I2C

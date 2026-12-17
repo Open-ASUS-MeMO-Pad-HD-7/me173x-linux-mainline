@@ -60,6 +60,13 @@
 			wakeup-source;
 			status = "okay";
 		};
+
+		bat: battery@11011000 {
+			compatible = "me173x,battery";
+			reg = <0x11011000 0x1000>;
+			charge-current-ma = <850>;
+			status = "okay";
+		};
 	};
 
 	virt-pci-host {

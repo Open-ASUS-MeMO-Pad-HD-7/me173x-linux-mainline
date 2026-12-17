@@ -29,6 +29,7 @@
 #include <linux/string.h>
 #include <linux/stdarg.h>
 #include <linux/soc/mediatek/me173x-pwrap.h>
+#include <linux/soc/mediatek/me173x-sdio.h>
 
 #include "kernel/event.h"
 #include "mt_partition.h"
@@ -794,6 +795,96 @@ static int me173x_msdc_init_work_sdio(void *data)
 	 */
 	return 0;
 }
+
+/* ---- SDIO accessors for me173x-modem (see me173x-sdio.h) ---- */
+extern int me173x_mmc_sdio_enable_func(struct sdio_func *func);
+extern int me173x_mmc_sdio_memcpy_fromio(struct sdio_func *func,
+					void *dst, unsigned int addr,
+					int count);
+extern int me173x_mmc_sdio_memcpy_toio(struct sdio_func *func,
+				       unsigned int addr, void *src,
+				       int count);
+
+static struct mmc_card *me173x_sdio_card(void)
+{
+	return me173x_mmc_get_card(3);
+}
+
+int me173x_sdio_ready(void)
+{
+	struct mmc_card *card = me173x_sdio_card();
+
+	return card && card->sdio_funcs > 0;
+}
+EXPORT_SYMBOL_GPL(me173x_sdio_ready);
+
+int me173x_sdio_enable_func1(void)
+{
+	struct mmc_card *card = me173x_sdio_card();
+
+	if (!card || !card->io_func[0])
+		return -ENODEV;
+	return me173x_mmc_sdio_enable_func(card->io_func[0]) ?
+		-EIO : 0;
+}
+EXPORT_SYMBOL_GPL(me173x_sdio_enable_func1);
+
+int me173x_sdio_readb(unsigned int fn, unsigned int addr, u8 *val)
+{
+	struct mmc_card *card = me173x_sdio_card();
+
+	if (!card)
+		return -ENODEV;
+	return me173x_mmc_io_rw_direct(card, 0, fn, addr, 0, val) ?
+		-EIO : 0;
+}
+EXPORT_SYMBOL_GPL(me173x_sdio_readb);
+
+int me173x_sdio_writeb(unsigned int fn, unsigned int addr, u8 val)
+{
+	struct mmc_card *card = me173x_sdio_card();
+
+	if (!card)
+		return -ENODEV;
+	return me173x_mmc_io_rw_direct(card, 1, fn, addr, val, NULL) ?
+		-EIO : 0;
+}
+EXPORT_SYMBOL_GPL(me173x_sdio_writeb);
+
+int me173x_sdio_read(unsigned int fn, unsigned int addr, void *buf,
+		     int count)
+{
+	struct mmc_card *card = me173x_sdio_card();
+
+	if (!card)
+		return -ENODEV;
+	if (fn == 0)
+		return me173x_mmc_io_rw_extended(card, 0, 0, addr, 1,
+						 buf, 1, count) ? -EIO : 0;
+	if (fn > SDIO_MAX_FUNCS || !card->io_func[fn - 1])
+		return -ENODEV;
+	return me173x_mmc_sdio_memcpy_fromio(card->io_func[fn - 1],
+					     buf, addr, count) ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(me173x_sdio_read);
+
+int me173x_sdio_write(unsigned int fn, unsigned int addr,
+		      const void *buf, int count)
+{
+	struct mmc_card *card = me173x_sdio_card();
+
+	if (!card)
+		return -ENODEV;
+	if (fn == 0)
+		return me173x_mmc_io_rw_extended(card, 1, 0, addr, 1,
+						 (void *)buf, 1,
+						 count) ? -EIO : 0;
+	if (fn > SDIO_MAX_FUNCS || !card->io_func[fn - 1])
+		return -ENODEV;
+	return me173x_mmc_sdio_memcpy_toio(card->io_func[fn - 1], addr,
+					   (void *)buf, count) ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(me173x_sdio_write);
 
 static int me173x_msdc_init_work(void *data)
 {

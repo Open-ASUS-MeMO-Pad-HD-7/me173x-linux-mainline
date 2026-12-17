@@ -84,16 +84,18 @@ static int me173x_sdio_readl(unsigned int fn, unsigned int addr, u32 *val)
 	return 0;
 }
 
-/*
- * 32-bit HIF writes go as one CMD53 transaction: assembling them
- * from 4x CMD52 byte writes only ever delivered the low byte to
- * the CHLPCR command bits (bit8 own-request never landed).
- */
 static int me173x_sdio_writel(unsigned int fn, unsigned int addr, u32 val)
 {
-	u32 le = cpu_to_le32(val);
+	u8 b[4];
+	int i, ret;
 
-	return me173x_sdio_write(fn, addr, &le, 4);
+	for (i = 0; i < 4; i++) {
+		b[i] = val >> (8 * i);
+		ret = me173x_sdio_writeb(fn, addr + i, b[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 /* Poll CHISR for RX_DONE; on completion read the packet from CRDR. */
@@ -153,14 +155,18 @@ static int me173x_hif_own_acquire(struct device *dev)
 	u32 chisr = 0, chlpcr = 0, ctfsr = 0;
 	unsigned int j;
 	bool found = false;
-	int ret = -ETIMEDOUT;
+	int ret;
 
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &chlpcr);
-	if (!ret) {
-		chlpcr |= ME173X_CHLPCR_FW_OWN_REQ_CLR;
-		ret = me173x_sdio_writel(1, ME173X_HIF_CHLPCR, chlpcr);
-	}
-	dev_info(dev, "own-clr CHLPCR=0x%08x write ret=%d\n", chlpcr, ret);
+	dev_info(dev, "own initial CHLPCR=0x%08x ret=%d\n", chlpcr, ret);
+	if (ret)
+		return ret;
+
+	chlpcr |= ME173X_CHLPCR_FW_OWN_REQ_CLR;
+	ret = me173x_sdio_writel(1, ME173X_HIF_CHLPCR, chlpcr);
+	me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &chlpcr);
+	dev_info(dev, "own-clr write ret=%d CHLPCR=0x%08x\n", ret, chlpcr);
+
 	for (j = 0; j < 200; j++) {
 		ret = me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &chlpcr);
 		if (ret)
@@ -168,18 +174,16 @@ static int me173x_hif_own_acquire(struct device *dev)
 		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &chisr);
 		if (ret)
 			break;
-		if (j == 0)
-			dev_info(dev, "own poll0 CHLPCR=0x%08x CHISR=0x%08x\n",
-				 chlpcr, chisr);
 		if ((chlpcr & ME173X_CHLPCR_FW_OWN_REQ_SET) ||
 		    (chisr & ME173X_CHISR_FW_OWN_BACK)) {
 			found = true;
 			break;
 		}
 		if (j % 50 == 49) {
-			u32 v = chlpcr | ME173X_CHLPCR_FW_OWN_REQ_CLR;
-
-			me173x_sdio_writel(1, ME173X_HIF_CHLPCR, v);
+			dev_info(dev, "own poll%u CHLPCR=0x%08x CHISR=0x%08x (re-clr)\n",
+				 j, chlpcr, chisr);
+			me173x_sdio_writel(1, ME173X_HIF_CHLPCR,
+					   chlpcr | ME173X_CHLPCR_FW_OWN_REQ_CLR);
 		}
 		msleep(5);
 	}

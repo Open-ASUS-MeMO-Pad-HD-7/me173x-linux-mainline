@@ -29,6 +29,12 @@
 #define ME173X_SPM_WAKEUP_EVENT_MASK	0x810
 #define ME173X_SPM_SLEEP_ISR_MASK	0x900
 #define ME173X_SPM_SLEEP_ISR_STATUS	0x904
+#define ME173X_SPM_PCM_TIMER_VAL	0x35c
+#define ME173X_SPM_PCM_TIMER_OUT	0x360
+#define ME173X_SPM_PCM_EVENT_REG_STA	0x3c0
+#define ME173X_SPM_PCM_FSM_STA		0x3c4
+#define ME173X_SPM_SLEEP_TIMER_STA	0x720
+#define ME173X_GPT_BASE			0x10008000
 #define ME173X_SPM_PROJECT_CODE		0x0b16
 
 struct me173x_spm_reg {
@@ -169,6 +175,11 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 			{ "WAKEUP_MASK", ME173X_SPM_WAKEUP_EVENT_MASK },
 			{ "ISR_MASK", ME173X_SPM_SLEEP_ISR_MASK },
 			{ "ISR_STATUS", ME173X_SPM_SLEEP_ISR_STATUS },
+			{ "PCM_TIMER_VAL", ME173X_SPM_PCM_TIMER_VAL },
+			{ "PCM_TIMER_OUT", ME173X_SPM_PCM_TIMER_OUT },
+			{ "PCM_EVENT_STA", ME173X_SPM_PCM_EVENT_REG_STA },
+			{ "PCM_FSM_STA", ME173X_SPM_PCM_FSM_STA },
+			{ "SLEEP_TIMER_STA", ME173X_SPM_SLEEP_TIMER_STA },
 		};
 		unsigned int i;
 		u32 key = ME173X_SPM_PROJECT_CODE << 16;
@@ -192,6 +203,42 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 		SPM_SYNC_WRITEL(0x0018, ME173X_SPM_SLEEP_ISR_STATUS);
 #undef SPM_SYNC_WRITEL
 		dev_info(dev, "SPM PCM reset to vendor init state\n");
+
+		/*
+		 * GPT dump + IRQ mask: the 32-bit GPT counters wrap at
+		 * ~330 s (started by LK) and the machine dies at that
+		 * instant in every configuration tried (GPT sched_clock
+		 * removed, GPT driver disabled in DT).  Log the GPT
+		 * channel state as left by the bootloader, then mask
+		 * all GPT IRQs and ack any pending ones so a compare
+		 * match at wrap cannot storm the CPU via SPI113.
+		 * Linux does not use the GPT any more (arch timer +
+		 * arch counter cover everything after the DT disable).
+		 */
+		{
+			void __iomem *gpt = devm_ioremap(dev, ME173X_GPT_BASE,
+							 0x80);
+			unsigned int ch;
+
+			if (gpt) {
+				dev_info(dev, "GPT IRQ_EN=0x%08x ACK=0x%08x\n",
+					 readl(gpt + 0x00), readl(gpt + 0x08));
+				for (ch = 1; ch <= 2; ch++)
+					dev_info(dev, "GPT ch%u CTRL=0x%08x CLK=0x%08x CNT=0x%08x CMP=0x%08x\n",
+						 ch,
+						 readl(gpt + 0x10 * ch),
+						 readl(gpt + 0x04 + 0x10 * ch),
+						 readl(gpt + 0x08 + 0x10 * ch),
+						 readl(gpt + 0x0c + 0x10 * ch));
+				writel(0x3f, gpt + 0x08);
+				writel(0, gpt + 0x00);
+				dev_info(dev, "GPT IRQs masked, pending acked\n");
+			}
+		}
+		/* Disarm the SPM PCM timer compare (if armed by LK). */
+		writel(0, reg->regs + ME173X_SPM_PCM_TIMER_VAL);
+		readl(reg->regs + ME173X_SPM_PCM_TIMER_VAL);
+		dev_info(dev, "SPM PCM_TIMER_VAL cleared\n");
 	}
 
 	pr_err("me173x-spm: dvfs_con raw=0x%x\n",

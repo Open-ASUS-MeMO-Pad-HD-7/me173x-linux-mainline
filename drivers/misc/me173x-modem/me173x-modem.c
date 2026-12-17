@@ -138,6 +138,35 @@ static int me173x_hif_poll_rx(struct device *dev, const char *tag)
 	return ret ? ret : 0;
 }
 
+/* Blind-read 512 bytes from CRDR via CMD52 and report any nonzero
+ * content: catches a reply even if RX_DONE/CRPLR semantics differ
+ * from the header documentation.
+ */
+static void me173x_hif_blind_read(struct device *dev, const char *tag)
+{
+	u8 *buf;
+	unsigned int j, nonzero = 0, first = 512;
+	int ret = 0;
+
+	buf = kmalloc(512, GFP_KERNEL);
+	if (!buf)
+		return;
+	memset(buf, 0, 512);
+	for (j = 0; j < 512; j++) {
+		ret = me173x_sdio_readb(1, ME173X_HIF_CRDR, &buf[j]);
+		if (ret)
+			break;
+		if (buf[j]) {
+			nonzero++;
+			if (first == 512)
+				first = j;
+		}
+	}
+	dev_info(dev, "%s blind CRDR ret=%d nonzero=%u first=%u head=%32ph\n",
+		 tag, ret, nonzero, first, buf);
+	kfree(buf);
+}
+
 static int me173x_hif_own_acquire(struct device *dev);
 static void me173x_hif_own_release(struct device *dev);
 
@@ -452,10 +481,13 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* PATCH_ADDRESS_CMD end-to-end test, two TX methods: CMD53
-	 * block FIFO write and CMD52 byte loop.  After each TX the
-	 * reply is polled while holding driver ownership (the RX
-	 * side may only present RX_DONE under host ownership).
+	/* End-to-end tests on a fresh chip (FIFO empty):
+	 *  1) PATCH_ADDRESS_CMD with HIF length including the 4-byte
+	 *     HIF header (the earlier variant test was invalidated
+	 *     by a full FIFO), padded CMD53, owned-RX + blind read.
+	 *  2) First real patch fragment of mt6628_patch_e2_hdr.bin
+	 *     (the ROM may only answer fragment commands).
+	 *  3) WMT_QUERY_STP.
 	 */
 	{
 		static const u8 patch_addr_cmd[] = {
@@ -463,29 +495,58 @@ static int me173x_modem_work(void *data)
 			0xD4, 0x01, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x00,
 			0xff, 0xff, 0xff, 0xff
 		};
-		static const struct {
-			const char *tag;
-			bool cmd53;
-		} attempts[] = {
-			{ "cmd53", true },
-			{ "cmd52", false },
-		};
-		unsigned int a;
+		static const u8 query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
+		const struct firmware *pfw = NULL;
+		u8 *frag = NULL;
+		int pfw_ret;
 
-		for (a = 0; a < ARRAY_SIZE(attempts); a++) {
-			ret = me173x_stp_send_wmt(dev, patch_addr_cmd,
-						  sizeof(patch_addr_cmd),
-						  true, true, false,
-						  attempts[a].cmd53);
-			dev_info(dev, "%s PATCH_ADDR send ret=%d\n",
-				 attempts[a].tag, ret);
-			me173x_hif_sample(dev, attempts[a].tag, 20, 50);
-			ret = me173x_hif_poll_rx_owned(dev, attempts[a].tag);
-			dev_info(dev, "%s owned-rx ret=%d\n",
-				 attempts[a].tag, ret);
-			if (!ret)
-				break;
+		ret = me173x_stp_send_wmt(dev, patch_addr_cmd,
+					  sizeof(patch_addr_cmd), true, true,
+					  true, true);
+		dev_info(dev, "hdrincl PATCH_ADDR send ret=%d\n", ret);
+		me173x_hif_sample(dev, "hdrincl", 20, 50);
+		ret = me173x_hif_poll_rx_owned(dev, "hdrincl");
+		dev_info(dev, "hdrincl owned-rx ret=%d\n", ret);
+		me173x_hif_blind_read(dev, "hdrincl");
+
+		pfw_ret = request_firmware(&pfw, ME173X_MODEM_FW_PATCH, dev);
+		if (pfw_ret || !pfw || pfw->size <= 28 + 1000) {
+			dev_err(dev, "patch fw for fragment: ret=%d\n", pfw_ret);
+		} else {
+			unsigned int cmdlen = 1 + 1000;
+
+			frag = kmalloc(5 + 1000, GFP_KERNEL);
+			if (frag) {
+				frag[0] = 0x01;
+				frag[1] = cmdlen & 0xff;
+				frag[2] = (cmdlen >> 8) & 0xff;
+				frag[3] = 0x00;
+				frag[4] = 0x01; /* WMT_PATCH_FRAG_1ST */
+				memcpy(frag + 5, pfw->data + 28, 1000);
+				dev_info(dev, "patch hdr date=%15ph hw=0x%04x sw=0x%04x\n",
+					 pfw->data,
+					 pfw->data[16] | (pfw->data[17] << 8),
+					 pfw->data[18] | (pfw->data[19] << 8));
+				ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
+							  true, true, false,
+							  true);
+				dev_info(dev, "FRAG0 send ret=%d\n", ret);
+				me173x_hif_sample(dev, "frag0", 20, 50);
+				ret = me173x_hif_poll_rx_owned(dev, "frag0");
+				dev_info(dev, "FRAG0 owned-rx ret=%d\n", ret);
+				me173x_hif_blind_read(dev, "frag0");
+				kfree(frag);
+			}
 		}
+		if (pfw)
+			release_firmware(pfw);
+
+		ret = me173x_stp_send_wmt(dev, query, sizeof(query), true,
+					  true, false, true);
+		dev_info(dev, "QUERY_STP send ret=%d\n", ret);
+		ret = me173x_hif_poll_rx_owned(dev, "query");
+		dev_info(dev, "QUERY_STP owned-rx ret=%d\n", ret);
+		me173x_hif_blind_read(dev, "query");
 	}
 
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);

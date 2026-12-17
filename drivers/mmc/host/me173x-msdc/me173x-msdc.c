@@ -579,6 +579,9 @@ static void me173x_combo_power_on(void)
 	 * defines no separate LDO_EN GPIO; sequence PMU low + RST low
 	 * (already driven by pin setup), PMU high, then RST high.
 	 */
+	/* Re-entrant: always start from PMU low + RST low (vendor step 4). */
+	me173x_gpio_set_out(176, 0);
+	me173x_gpio_set_out(225, 0);
 	msleep(100); /* DFT_LDO_STABLE_TIME */
 	/* Mirror the vendor sequence and read back the PMIC rail-status
 	 * registers through WACS2 while it is ready.  This is read-only;
@@ -701,9 +704,10 @@ static int me173x_msdc_init_work_sdio(void *data)
 	}
 	dev->host = host;
 
-	me173x_combo_power_on();
-	pr_err("me173x-msdc-sdio: combo power on done\n");
-
+	/* Stock order: the MSDC3 host is initialized at boot while the
+	 * combo chip is still unpowered; WMT powers the chip afterwards
+	 * and only then is the SDIO card enumerated.
+	 */
 	err = mmc_init_host(host, 3);
 	if (err) {
 		dev_err(&pdev->dev, "mmc_init_host(3) failed %d\n", err);
@@ -711,11 +715,25 @@ static int me173x_msdc_init_work_sdio(void *data)
 	}
 	pr_err("me173x-msdc-sdio: host3 init ok\n");
 
+	me173x_combo_power_on();
+	pr_err("me173x-msdc-sdio: combo power on done\n");
+
 	memset(me173x_din_trans, 0, sizeof(me173x_din_trans));
 	memset(me173x_din_trans_send, 0, sizeof(me173x_din_trans_send));
 	memset(me173x_din_high, 0, sizeof(me173x_din_high));
 	me173x_din_samples = 0;
 	err = mmc_init_card(host, card);
+	if (err) {
+		pr_err("me173x-msdc-sdio: first enumeration failed %d, power-cycling combo and retrying\n",
+		       err);
+		me173x_combo_power_on();
+		pr_err("me173x-msdc-sdio: combo power cycle done\n");
+		memset(me173x_din_trans, 0, sizeof(me173x_din_trans));
+		memset(me173x_din_trans_send, 0, sizeof(me173x_din_trans_send));
+		memset(me173x_din_high, 0, sizeof(me173x_din_high));
+		me173x_din_samples = 0;
+		err = mmc_init_card(host, card);
+	}
 	{
 		int b;
 

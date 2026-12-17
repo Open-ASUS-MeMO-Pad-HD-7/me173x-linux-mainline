@@ -67,6 +67,11 @@
 /* MT6320 PMIC registers */
 #define PMIC_CHR_CON0		0x0000
 #define PMIC_CHR_CON23		0x002E
+#define PMIC_FGADC_CON0		0x0618
+#define PMIC_INT_EN_A		0x0178
+#define PMIC_INT_EN_B		0x017a
+#define PMIC_INT_STATUS0	0x0184
+#define PMIC_INT_STATUS1	0x0186
 #define PMIC_AUXADC_ADC0	0x0512
 #define PMIC_AUXADC_ADC11	0x0528
 #define PMIC_AUXADC_CON0	0x0540
@@ -940,6 +945,17 @@ static int me173x_battery_probe(struct platform_device *pdev)
 				me173x_pmic_write(bat, PMIC_CHR_CON23,
 						  chr_con23 & ~BIT(4));
 				dev_info(dev, "PMIC CHRWDT disabled\n");
+			}
+			{
+				u16 fg = 0, ia = 0, ib = 0, sa = 0, sb = 0;
+
+				me173x_pmic_read(bat, PMIC_FGADC_CON0, &fg);
+				me173x_pmic_read(bat, PMIC_INT_EN_A, &ia);
+				me173x_pmic_read(bat, PMIC_INT_EN_B, &ib);
+				me173x_pmic_read(bat, PMIC_INT_STATUS0, &sa);
+				me173x_pmic_read(bat, PMIC_INT_STATUS1, &sb);
+				dev_info(dev, "PMIC FGADC_CON0=0x%04x INT_EN=0x%04x/0x%04x INT_STA=0x%04x/0x%04x\n",
+					 fg, ia, ib, sa, sb);
 			}
 		}
 	}

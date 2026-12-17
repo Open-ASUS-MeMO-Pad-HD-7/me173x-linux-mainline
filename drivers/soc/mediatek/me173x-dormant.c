@@ -65,8 +65,9 @@ static void me173x_dormant_reprogram(struct me173x_dormant *dorm)
 	readl(dorm->gpt_base + ME173X_GPT_CTRL_CH4);
 	writel(val, dorm->spm_base + ME173X_SPM_PCM_TIMER_VAL);
 	readl(dorm->spm_base + ME173X_SPM_PCM_TIMER_VAL);
-	dev_dbg(dorm->dev, "SPM timer armed +%ds (val=0x%08x)\n",
-		ME173X_DORMANT_AHEAD_S, val);
+	dev_info(dorm->dev, "SPM timer armed +%ds GPT ch4 cnt=0x%08x val=0x%08x\n",
+		 ME173X_DORMANT_AHEAD_S,
+		 readl(dorm->gpt_base + ME173X_GPT_CNT_CH4), val);
 }
 
 static void me173x_dormant_work(struct work_struct *work)

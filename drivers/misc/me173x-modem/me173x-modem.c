@@ -143,27 +143,32 @@ static int me173x_hif_poll_rx(struct device *dev, const char *tag)
  */
 static int me173x_hif_own_acquire(struct device *dev)
 {
-	u32 chisr = 0, ctfsr = 0;
+	u32 chisr = 0, ctfsr = 0, chlpcr = 0;
 	unsigned int j;
+	bool found = false;
 	int ret = -ETIMEDOUT;
 
-	ret = me173x_sdio_writel(1, ME173X_HIF_CHLPCR,
-				 ME173X_CHLPCR_FW_OWN_REQ_SET);
-	dev_info(dev, "own-set write ret=%d\n", ret);
-	for (j = 0; j < 100; j++) {
+	ret = me173x_sdio_readl(1, ME173X_HIF_CHLPCR, &chlpcr);
+	if (!ret) {
+		chlpcr |= ME173X_CHLPCR_FW_OWN_REQ_SET;
+		ret = me173x_sdio_writel(1, ME173X_HIF_CHLPCR, chlpcr);
+	}
+	dev_info(dev, "own-set CHLPCR=0x%08x write ret=%d\n", chlpcr, ret);
+	for (j = 0; j < 200; j++) {
 		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &chisr);
 		if (ret)
 			break;
 		if (chisr & ME173X_CHISR_FW_OWN_BACK) {
-			ret = 0;
+			found = true;
 			break;
 		}
-		msleep(1);
+		msleep(5);
 	}
-	dev_info(dev, "own-acquire CHISR=0x%08x ret=%d\n", chisr, ret);
+	dev_info(dev, "own-acquire found=%d CHISR=0x%08x polls=%u\n",
+		 found, chisr, j);
 	me173x_sdio_readl(1, ME173X_HIF_CTFSR, &ctfsr);
 	dev_info(dev, "CTFSR after own-acquire=0x%08x\n", ctfsr);
-	return ret;
+	return found ? 0 : -ETIMEDOUT;
 }
 
 static void me173x_hif_own_release(struct device *dev)
@@ -310,12 +315,18 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* STP resync, then one WMT_QUERY_STP through the
-	 * own-acquire -> CTDR -> own-release dance and a 2 s RX poll.
-	 * A reply here validates the HIF FIFO transport before the
-	 * firmware patch download is implemented on top of it.
+	/* STP resync, then the first real SDIO command of the vendor
+	 * multi-patch flow (WMT_PATCH_ADDRESS_CMD, which the chip ROM
+	 * must answer before any patch download), then QUERY_STP as a
+	 * second probe.  Each goes through own-acquire -> CTDR ->
+	 * own-release with a 2 s RX poll.
 	 */
 	{
+		static const u8 patch_addr_cmd[] = {
+			0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
+			0xD4, 0x01, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x00,
+			0xff, 0xff, 0xff, 0xff
+		};
 		static const u8 query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
 		unsigned int j;
 
@@ -323,6 +334,12 @@ static int me173x_modem_work(void *data)
 			me173x_sdio_writeb(1, ME173X_HIF_CTDR, 0x7f);
 		msleep(100);
 		dev_info(dev, "STP resync sent\n");
+
+		ret = me173x_stp_send_wmt(dev, patch_addr_cmd,
+					  sizeof(patch_addr_cmd));
+		dev_info(dev, "PATCH_ADDR send ret=%d\n", ret);
+		ret = me173x_hif_poll_rx(dev, "patch-addr-rx");
+		dev_info(dev, "PATCH_ADDR rx ret=%d\n", ret);
 
 		ret = me173x_stp_send_wmt(dev, query, sizeof(query));
 		dev_info(dev, "QUERY_STP send ret=%d\n", ret);

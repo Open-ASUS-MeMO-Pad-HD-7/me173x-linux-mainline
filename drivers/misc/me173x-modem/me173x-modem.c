@@ -517,6 +517,33 @@ static int me173x_modem_work(void *data)
 	if (ret)
 		goto out;
 
+	/* Programmatic HIF reset without a reboot: cycle func1 off
+	 * and on through CCCR, then restore the 512-byte block size
+	 * (function disable resets the HIF FSM and FIFO state).
+	 */
+	{
+		u8 ioe = 0, ior = 0;
+		unsigned int tries;
+
+		ret = me173x_sdio_readb(0, 0x02, &ioe);
+		if (!ret)
+			ret = me173x_sdio_writeb(0, 0x02, ioe & ~BIT(1));
+		dev_info(dev, "func1 disable ret=%d (ioe was 0x%02x)\n", ret, ioe);
+		msleep(100);
+		ret = me173x_sdio_writeb(0, 0x02, ioe | BIT(1));
+		for (tries = 0; tries < 100; tries++) {
+			me173x_sdio_readb(0, 0x03, &ior);
+			if (ior & BIT(1))
+				break;
+			msleep(1);
+		}
+		dev_info(dev, "func1 re-enable ret=%d ior=0x%02x tries=%u\n",
+			 ret, ior, tries);
+		me173x_sdio_writeb(0, 0x110, 0x00);
+		me173x_sdio_writeb(0, 0x111, 0x02);
+		msleep(50);
+	}
+
 	/* Function-1 FBR block (vendor/device IDs live here). */
 	for (i = 0; i < 0x10; i++) {
 		ret = me173x_sdio_readb(1, 0x100 + i, &v);

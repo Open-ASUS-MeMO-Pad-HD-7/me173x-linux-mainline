@@ -572,78 +572,62 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* Window probe: MT6628 may place the STP TX window at a
-	 * different offset than the MT6620-derived header (0x18).
-	 * The WLAN function on the same chip has TX data at 0x28.
-	 * Try FRAG0 via CMD52 at candidate TX offsets, watching
-	 * CHISR and blind-reading candidate RX offsets.
+	/* Inband reset, then FRAG0 via CMD53 byte-mode chunks at
+	 * CTDR 0x18 (vendor sdio_writesb style; the glue block-size
+	 * fix in the running kernel should make this path work now).
 	 */
 	{
-		static const unsigned int tx_offs[] = { 0x18 };
-		static const unsigned int rx_offs[] = { 0x1c, 0x30, 0x34 };
+		static const u8 reset_payload[] = {
+			0xC0, 0x01, 0xC0, 0xDE, 0x3E, 0xD1, 0xA7, 0xEF
+		};
+		u8 reset_pkt[8 + 4 + sizeof(reset_payload) + 2];
 		const struct firmware *pfw = NULL;
 		u8 *frag = NULL;
-		unsigned int cmdlen = 1 + 1000;
-		unsigned int j, a, b;
+		u16 crc;
 		int pfw_ret;
+
+		memset(reset_pkt, 0x7f, 8);
+		reset_pkt[8] = 0x80;
+		reset_pkt[9] = (5 << 4) | ((sizeof(reset_payload) >> 8) & 0x0f);
+		reset_pkt[10] = sizeof(reset_payload) & 0xff;
+		reset_pkt[11] = (reset_pkt[8] + reset_pkt[9] + reset_pkt[10]) & 0xff;
+		memcpy(reset_pkt + 12, reset_payload, sizeof(reset_payload));
+		crc = me173x_stp_crc16(reset_payload, sizeof(reset_payload));
+		reset_pkt[12 + sizeof(reset_payload)] = crc & 0xff;
+		reset_pkt[12 + sizeof(reset_payload) + 1] = (crc >> 8) & 0xff;
+
+		ret = me173x_hif_send_raw(dev, reset_pkt, sizeof(reset_pkt));
+		dev_info(dev, "INBAND_RESET send ret=%d\n", ret);
+		msleep(200);
 
 		pfw_ret = request_firmware(&pfw, ME173X_MODEM_FW_PATCH, dev);
 		if (pfw_ret || !pfw || pfw->size <= 28 + 1000) {
 			dev_err(dev, "patch fw: ret=%d\n", pfw_ret);
-			goto win_out;
+			goto frag_out;
 		}
 		frag = kmalloc(5 + 1000, GFP_KERNEL);
 		if (!frag)
-			goto win_out;
-		frag[0] = 0x01;
-		frag[1] = 0x01;
-		frag[2] = cmdlen & 0xff;
-		frag[3] = (cmdlen >> 8) & 0xff;
-		frag[4] = 0x01;
-		memcpy(frag + 5, pfw->data + 28, 1000);
+			goto frag_out;
+		{
+			unsigned int cmdlen = 1 + 1000;
 
-		for (a = 0; a < ARRAY_SIZE(tx_offs); a++) {
-			unsigned int stp_len = 5 + 1000 + 6;
-			unsigned int total = 4 + stp_len;
-			unsigned int padded = round_up(total, 512);
-			u8 *pkt = kzalloc(padded, GFP_KERNEL);
-			int tret = 0;
-
-			if (!pkt)
-				continue;
-			pkt[0] = stp_len & 0xff;
-			pkt[1] = (stp_len >> 8) & 0xff;
-			pkt[4] = 0x80;
-			pkt[5] = (ME173X_STP_TYPE_WMT << 4) |
-				 (((5 + 1000) >> 8) & 0x0f);
-			pkt[6] = (5 + 1000) & 0xff;
-			memcpy(pkt + 8, frag, 5 + 1000);
-
-			me173x_hif_own_acquire(dev);
-			/* CMD53 byte-mode in 256-byte chunks (vendor
-			 * sdio_writesb style); the glue helper decides
-			 * block vs byte mode from the chunk size.
-			 */
-			for (j = 0; j < padded; j += 256) {
-				unsigned int chunk = min(padded - j, 256U);
-
-				tret = me173x_sdio_write_fifo(1, tx_offs[a],
-							      pkt + j, chunk);
-				if (tret)
-					break;
-			}
-			dev_info(dev, "WIN 0x%02x TX %u ret=%d\n",
-				 tx_offs[a], padded, tret);
-			kfree(pkt);
-			me173x_hif_own_release(dev);
-			msleep(300);
-			me173x_hif_sample(dev, "win", 5, 100);
-			for (b = 0; b < ARRAY_SIZE(rx_offs); b++)
-				me173x_hif_blind_read_at(dev, "win",
-							rx_offs[b], 64);
+			frag[0] = 0x01;
+			frag[1] = 0x01;
+			frag[2] = cmdlen & 0xff;
+			frag[3] = (cmdlen >> 8) & 0xff;
+			frag[4] = 0x01; /* WMT_PATCH_FRAG_1ST */
+			memcpy(frag + 5, pfw->data + 28, 1000);
 		}
+		ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
+					  ME173X_STP_SDIO_BLK_SIZE,
+					  true, false, true);
+		dev_info(dev, "FRAG0-cmd53 send ret=%d\n", ret);
+		me173x_hif_sample(dev, "frag0-cmd53", 30, 100);
+		ret = me173x_hif_poll_rx_owned(dev, "frag0-cmd53");
+		dev_info(dev, "FRAG0-cmd53 owned-rx ret=%d\n", ret);
+		me173x_hif_blind_read(dev, "frag0-cmd53");
 		kfree(frag);
-win_out:
+frag_out:
 		if (pfw)
 			release_firmware(pfw);
 	}

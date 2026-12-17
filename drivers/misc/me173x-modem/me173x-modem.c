@@ -552,8 +552,8 @@ static int me173x_modem_work(void *data)
 
 		ret = me173x_sdio_readb(0, 0x04, &ien);
 		if (!ret)
-			ret = me173x_sdio_writeb(0, 0x04, ien | BIT(1));
-		dev_info(dev, "CCCR IEN set ret=%d (was 0x%02x)\n", ret, ien);
+			ret = me173x_sdio_writeb(0, 0x04, ien & ~BIT(1));
+		dev_info(dev, "CCCR IEN clear ret=%d (was 0x%02x)\n", ret, ien);
 	}
 
 	/* HIF interrupt-path bring-up: enable the status bits we poll
@@ -584,64 +584,48 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* Inband reset, then FRAG0 via CMD53 byte-mode chunks at
-	 * CTDR 0x18 (vendor sdio_writesb style; the glue block-size
-	 * fix in the running kernel should make this path work now).
+	/* Big-endian HIF length test: QUERY_STP as the very first
+	 * packet on a fresh FIFO, with the 16-bit HIF length stored
+	 * big-endian ([0x00][len]) instead of little-endian.  If the
+	 * chip HIF parses BE, all our previous LE packets were
+	 * swallowed as giant bogus packets and the MCU never saw a
+	 * valid STP frame.  Expected reply payload (vendor):
+	 * {02 04 06 00 00 04 11 00 00 00} (WMT_QUERY_STP_EVT_DEFAULT).
 	 */
 	{
-		static const u8 reset_payload[] = {
-			0xC0, 0x01, 0xC0, 0xDE, 0x3E, 0xD1, 0xA7, 0xEF
-		};
-		u8 reset_pkt[8 + 4 + sizeof(reset_payload) + 2];
-		const struct firmware *pfw = NULL;
-		u8 *frag = NULL;
-		u16 crc;
-		int pfw_ret;
+		static const u8 query[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
+		unsigned int stp_len = sizeof(query) + 6;
+		unsigned int total = 4 + stp_len;
+		unsigned int padded = round_up(total, ME173X_STP_SDIO_BLK_SIZE);
+		u8 *pkt = kzalloc(padded, GFP_KERNEL);
+		unsigned int j;
 
-		memset(reset_pkt, 0x7f, 8);
-		reset_pkt[8] = 0x80;
-		reset_pkt[9] = (5 << 4) | ((sizeof(reset_payload) >> 8) & 0x0f);
-		reset_pkt[10] = sizeof(reset_payload) & 0xff;
-		reset_pkt[11] = (reset_pkt[8] + reset_pkt[9] + reset_pkt[10]) & 0xff;
-		memcpy(reset_pkt + 12, reset_payload, sizeof(reset_payload));
-		crc = me173x_stp_crc16(reset_payload, sizeof(reset_payload));
-		reset_pkt[12 + sizeof(reset_payload)] = crc & 0xff;
-		reset_pkt[12 + sizeof(reset_payload) + 1] = (crc >> 8) & 0xff;
+		if (!pkt)
+			goto be_out;
+		pkt[0] = (stp_len >> 8) & 0xff;	/* BE length */
+		pkt[1] = stp_len & 0xff;
+		pkt[4] = 0x80;
+		pkt[5] = (ME173X_STP_TYPE_WMT << 4) | ((sizeof(query) >> 8) & 0x0f);
+		pkt[6] = sizeof(query) & 0xff;
+		memcpy(pkt + 8, query, sizeof(query));
 
-		ret = me173x_hif_send_raw(dev, reset_pkt, sizeof(reset_pkt));
-		dev_info(dev, "INBAND_RESET send ret=%d\n", ret);
-		msleep(200);
-
-		pfw_ret = request_firmware(&pfw, ME173X_MODEM_FW_PATCH, dev);
-		if (pfw_ret || !pfw || pfw->size <= 28 + 1000) {
-			dev_err(dev, "patch fw: ret=%d\n", pfw_ret);
-			goto frag_out;
+		me173x_hif_own_acquire(dev);
+		ret = 0;
+		for (j = 0; j < padded; j++) {
+			ret = me173x_sdio_writeb(1, ME173X_HIF_CTDR, pkt[j]);
+			if (ret)
+				break;
 		}
-		frag = kmalloc(5 + 1000, GFP_KERNEL);
-		if (!frag)
-			goto frag_out;
-		{
-			unsigned int cmdlen = 1 + 1000;
+		dev_info(dev, "BE QUERY_STP TX %u ret=%d\n", padded, ret);
+		kfree(pkt);
+		me173x_hif_own_release(dev);
 
-			frag[0] = 0x01;
-			frag[1] = 0x01;
-			frag[2] = cmdlen & 0xff;
-			frag[3] = (cmdlen >> 8) & 0xff;
-			frag[4] = 0x01; /* WMT_PATCH_FRAG_1ST */
-			memcpy(frag + 5, pfw->data + 28, 1000);
-		}
-		ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
-					  ME173X_STP_SDIO_BLK_SIZE,
-					  true, false, false);
-		dev_info(dev, "FRAG0-ien send ret=%d\n", ret);
-		me173x_hif_sample(dev, "frag0-ien", 30, 100);
-		ret = me173x_hif_poll_rx_owned(dev, "frag0-ien");
-		dev_info(dev, "FRAG0-ien owned-rx ret=%d\n", ret);
-		me173x_hif_blind_read(dev, "frag0-ien");
-		kfree(frag);
-frag_out:
-		if (pfw)
-			release_firmware(pfw);
+		me173x_hif_sample(dev, "be-query", 30, 100);
+		ret = me173x_hif_poll_rx_owned(dev, "be-query");
+		dev_info(dev, "BE QUERY_STP owned-rx ret=%d\n", ret);
+		me173x_hif_blind_read(dev, "be-query");
+be_out:
+		;
 	}
 
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);

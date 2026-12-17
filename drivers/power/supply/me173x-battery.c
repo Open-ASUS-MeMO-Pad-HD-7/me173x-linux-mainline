@@ -590,7 +590,7 @@ static void me173x_battery_service(struct me173x_battery *bat)
 	if (ret)
 		return;
 
-	/* Keep the bootloader-armed PMIC charger watchdog off. */
+	/* Kick the PMIC charger watchdog (TD=0, ~4 s timeout). */
 	{
 		u16 chr_con23 = 0, int_sta1 = 0;
 
@@ -600,14 +600,17 @@ static void me173x_battery_service(struct me173x_battery *bat)
 				 bat->last_int_status1, int_sta1);
 			bat->last_int_status1 = int_sta1;
 		}
-		if (!me173x_pmic_read(bat, PMIC_CHR_CON23, &chr_con23))
+		if (!me173x_pmic_read(bat, PMIC_CHR_CON23, &chr_con23)) {
 			bat->last_chr_con23 = chr_con23;
-		if (!me173x_pmic_read(bat, PMIC_CHR_CON23, &chr_con23) &&
-		    (chr_con23 & BIT(4))) {
-			me173x_pmic_write(bat, PMIC_CHR_CON23,
-					  (chr_con23 & ~BIT(4)) | BIT(8));
-			dev_warn(bat->dev, "PMIC CHRWDT re-armed (0x%04x), disabled again\n",
-				 chr_con23);
+			if (!(chr_con23 & BIT(4)) || (chr_con23 & 0xf)) {
+				me173x_pmic_write(bat, PMIC_CHR_CON23,
+						  (chr_con23 & ~0x1f) | BIT(4) | BIT(8));
+				dev_warn(bat->dev, "PMIC CHRWDT reprogrammed (was 0x%04x)\n",
+					 chr_con23);
+			} else {
+				me173x_pmic_write(bat, PMIC_CHR_CON23,
+						  chr_con23 | BIT(8));
+			}
 		}
 	}
 
@@ -951,43 +954,44 @@ static int me173x_battery_probe(struct platform_device *pdev)
 
 	/*
 	 * The PMIC charger watchdog (CHRWDT) is armed by the
-	 * bootloader with a ~330 s timeout and expires into an
-	 * interrupt storm (the stock charger driver kicks it
-	 * every couple of seconds in its loop).  The PMIC's own
-	 * charger is unused here (the BQ24156 does the charging),
-	 * so disable the watchdog instead of kicking it.
+	 * bootloader.  Like the stock charger driver, keep it
+	 * enabled with the shortest timeout (TD=0) and kick it
+	 * every second from the service work; mask its interrupt
+	 * so a missed kick can never storm the CPU.  (Disabling
+	 * it outright was tried first and the machine still died
+	 * at ~330 s, so this may not be the (only) culprit - the
+	 * CHR_CON23/INT_STATUS1 logs below will show it.)
 	 */
 	{
-		u16 chr_con23 = 0;
+		u16 chr_con23 = 0, int_en = 0, after = 0;
 
 		if (!me173x_pmic_read(bat, PMIC_CHR_CON23, &chr_con23)) {
+			u16 want = (chr_con23 & ~0x1f) | BIT(4) | BIT(8);
+
 			dev_info(dev, "PMIC CHR_CON23=0x%04x TD=%u EN=%d WR=%d\n",
 				 chr_con23, chr_con23 & 0xf,
 				 !!(chr_con23 & BIT(4)), !!(chr_con23 & BIT(8)));
-			if (chr_con23 & BIT(4)) {
-				u16 after = 0;
+			me173x_pmic_write(bat, PMIC_CHR_CON23, want);
+			me173x_pmic_read(bat, PMIC_CHR_CON23, &after);
+			dev_info(dev, "PMIC CHRWDT TD=0 EN=1 set, CHR_CON23=0x%04x\n",
+				 after);
+		}
+		if (!me173x_pmic_read(bat, PMIC_INT_EN_A, &int_en) &&
+		    (int_en & BIT(8))) {
+			me173x_pmic_write(bat, PMIC_INT_EN_A, int_en & ~BIT(8));
+			dev_info(dev, "PMIC watchdog interrupt masked (INT_EN 0x%04x)\n",
+				 int_en);
+		}
+		{
+			u16 fg = 0, ia = 0, ib = 0, sa = 0, sb = 0;
 
-				/* PMIC register writes only take effect
-				 * with the WR trigger bit (bit8) set, as
-				 * the vendor upmu setters do implicitly.
-				 */
-				ret = me173x_pmic_write(bat, PMIC_CHR_CON23,
-							(chr_con23 & ~BIT(4)) | BIT(8));
-				me173x_pmic_read(bat, PMIC_CHR_CON23, &after);
-				dev_info(dev, "PMIC CHRWDT disable ret=%d CHR_CON23=0x%04x -> 0x%04x\n",
-					 ret, chr_con23, after);
-			}
-			{
-				u16 fg = 0, ia = 0, ib = 0, sa = 0, sb = 0;
-
-				me173x_pmic_read(bat, PMIC_FGADC_CON0, &fg);
-				me173x_pmic_read(bat, PMIC_INT_EN_A, &ia);
-				me173x_pmic_read(bat, PMIC_INT_EN_B, &ib);
-				me173x_pmic_read(bat, PMIC_INT_STATUS0, &sa);
-				me173x_pmic_read(bat, PMIC_INT_STATUS1, &sb);
-				dev_info(dev, "PMIC FGADC_CON0=0x%04x INT_EN=0x%04x/0x%04x INT_STA=0x%04x/0x%04x\n",
-					 fg, ia, ib, sa, sb);
-			}
+			me173x_pmic_read(bat, PMIC_FGADC_CON0, &fg);
+			me173x_pmic_read(bat, PMIC_INT_EN_A, &ia);
+			me173x_pmic_read(bat, PMIC_INT_EN_B, &ib);
+			me173x_pmic_read(bat, PMIC_INT_STATUS0, &sa);
+			me173x_pmic_read(bat, PMIC_INT_STATUS1, &sb);
+			dev_info(dev, "PMIC FGADC_CON0=0x%04x INT_EN=0x%04x/0x%04x INT_STA=0x%04x/0x%04x\n",
+				 fg, ia, ib, sa, sb);
 		}
 	}
 

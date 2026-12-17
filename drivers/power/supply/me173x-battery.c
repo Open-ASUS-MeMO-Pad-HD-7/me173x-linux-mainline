@@ -131,6 +131,9 @@ struct me173x_battery {
 	u8 bq_con0, bq_con1, bq_con4, bq_con5;
 	u8 charge_current_reg;	/* CON4 value for the target current */
 	int input_limit_ma;
+	u32 last_log_mv;
+	int last_log_percent;
+	int last_log_status;
 };
 
 /* ----- PMIC (MT6320) access via pwrap ----- */
@@ -671,6 +674,20 @@ static void me173x_battery_service(struct me173x_battery *bat)
 	}
 	if (bat->status != POWER_SUPPLY_STATUS_CHARGING)
 		bat->charge_current_ma = 0;
+
+	/* Bring-up visibility: log whenever the picture changes. */
+	if (bat->voltage_mv != bat->last_log_mv ||
+	    bat->percent != bat->last_log_percent ||
+	    bat->status != bat->last_log_status) {
+		bat->last_log_mv = bat->voltage_mv;
+		bat->last_log_percent = bat->percent;
+		bat->last_log_status = bat->status;
+		dev_info(bat->dev,
+			 "VBAT=%u mV pct=%d I=%d mA status=%d charger=%d input=%d mA CON0=0x%02x\n",
+			 bat->voltage_mv, bat->percent, bat->charge_current_ma,
+			 bat->status, bat->charger_present,
+			 bat->input_limit_ma, bat->bq_con0);
+	}
 }
 
 static void me173x_battery_work(struct work_struct *work)

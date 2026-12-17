@@ -348,7 +348,19 @@ static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
 		me173x_hif_own_acquire(dev);
 
 	if (use_cmd53) {
-		ret = me173x_sdio_write_fifo(1, ME173X_HIF_CTDR, pkt, padded);
+		/* Byte-mode CMD53 in 256-byte chunks: the glue turns a
+		 * single 512-byte write into block mode, which this
+		 * HIF appears to ignore; the vendor helper uses
+		 * sdio_writesb (byte mode) exclusively.
+		 */
+		for (j = 0; j < padded; j += 256) {
+			unsigned int chunk = min(padded - j, 256U);
+
+			ret = me173x_sdio_write_fifo(1, ME173X_HIF_CTDR,
+						     pkt + j, chunk);
+			if (ret)
+				break;
+		}
 	} else {
 		for (j = 0; j < padded; j++) {
 			ret = me173x_sdio_writeb(1, ME173X_HIF_CTDR, pkt[j]);
@@ -547,13 +559,22 @@ static int me173x_modem_work(void *data)
 				memcpy(frag + 5, pfw->data + 28, 1000);
 				ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
 							  ME173X_STP_SDIO_BLK_SIZE,
-							  true, false, false);
+							  true, false, true);
 				dev_info(dev, "scan FRAG0 send ret=%d\n", ret);
 				kfree(frag);
 			}
 		}
 		if (pfw)
 			release_firmware(pfw);
+
+		/* FBR1 bytes 0x100-0x11f (block-size regs live at +0x10). */
+		for (j = 0; j < 32; j++) {
+			u8 bv = 0;
+
+			me173x_sdio_readb(1, 0x100 + j, &bv);
+			if (bv)
+				dev_info(dev, "FBR1[0x%02x]=0x%02x\n", j, bv);
+		}
 
 		msleep(1000);
 		for (j = 0; j < 16; j++) {

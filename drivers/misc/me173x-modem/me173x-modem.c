@@ -313,6 +313,56 @@ static void me173x_hif_sample(struct device *dev, const char *tag,
 	}
 }
 
+/* CRC-16 (reflected poly 0x8005, init 0), as in the vendor
+ * osal_crc16 used for STP packet trailers.
+ */
+static u16 me173x_stp_crc16(const u8 *data, unsigned int len)
+{
+	u16 crc = 0;
+	unsigned int i;
+	int bit;
+
+	for (i = 0; i < len; i++) {
+		crc ^= data[i];
+		for (bit = 0; bit < 8; bit++)
+			crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
+	}
+	return crc;
+}
+
+/* Send a raw byte stream as one HIF packet (header + stream,
+ * padded to 512), framed by the ownership dance.  Used for the
+ * STP inband-reset sequence, which includes its own resync bytes.
+ */
+static int me173x_hif_send_raw(struct device *dev, const u8 *data,
+			       unsigned int len)
+{
+	unsigned int padded = round_up(ME173X_STP_HIF_HDR_LEN + len,
+				       ME173X_STP_SDIO_BLK_SIZE);
+	u8 *pkt;
+	unsigned int j;
+	int ret;
+
+	pkt = kzalloc(padded, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+	pkt[0] = len & 0xff;
+	pkt[1] = (len >> 8) & 0xff;
+	memcpy(pkt + ME173X_STP_HIF_HDR_LEN, data, len);
+
+	me173x_hif_own_acquire(dev);
+	for (j = 0; j < padded; j++) {
+		ret = me173x_sdio_writeb(1, ME173X_HIF_CTDR, pkt[j]);
+		if (ret)
+			break;
+	}
+	dev_info(dev, "RAW TX %u bytes (valid %u) ret=%d\n",
+		 padded, ME173X_STP_HIF_HDR_LEN + len, ret);
+	kfree(pkt);
+	me173x_hif_own_release(dev);
+	return ret;
+}
+
 /* Send one WMT payload as an STP packet (type WMT) over SDIO HIF:
  * own-acquire, HIF header + STP frame padded to 512 bytes written
  * byte-wise (CMD52) to CTDR, own-release.  CMD52 is used because
@@ -373,8 +423,11 @@ static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
 	dev_info(dev, "STP TX %s %u bytes (valid %u) ret=%d\n",
 		 use_cmd53 ? "fifo" : "bytes", padded, total, ret);
 	kfree(pkt);
-	if (ret)
+	if (ret) {
+		if (acquire)
+			me173x_hif_own_release(dev);
 		return ret;
+	}
 
 	for (j = 0; j < 50; j++) {
 		ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
@@ -493,100 +546,68 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* Register-map scan: dump fn1 words 0x00-0x3f before/after a
-	 * FRAG0 TX and log every change (a reply or MCU-written state
-	 * must appear somewhere), probe fn2 CCIR/CHLPCR in case STP
-	 * lives there, and dump the CIS for the function list.
+	/* Inband STP reset first (vendor mtk_wcn_stp_inband_reset):
+	 * 8x 0x7f resync bytes, then an STP_TASK packet carrying
+	 * {C0 01 C0 DE 3E D1 A7 EF} with header checksum and CRC16.
+	 * This forces both STP parsers to a known state regardless
+	 * of what the chip ROM parser was doing before.  Then the
+	 * first patch fragment.
 	 */
 	{
-		static const u8 patch_addr_cmd[] = {
-			0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
-			0xD4, 0x01, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x00,
-			0xff, 0xff, 0xff, 0xff
+		static const u8 reset_payload[] = {
+			0xC0, 0x01, 0xC0, 0xDE, 0x3E, 0xD1, 0xA7, 0xEF
 		};
-		u32 base_words[16], post_words[16];
+		u8 reset_pkt[8 + 4 + sizeof(reset_payload) + 2];
 		const struct firmware *pfw = NULL;
-		u8 *frag = NULL, *cis = NULL;
-		unsigned int j;
-		u32 v = 0;
+		u8 *frag = NULL;
+		u16 crc;
+		int pfw_ret;
 
-		for (j = 0; j < 16; j++) {
-			me173x_sdio_readl(1, j * 4, &base_words[j]);
-			dev_info(dev, "fn1 pre  +0x%02x = 0x%08x\n",
-				 j * 4, base_words[j]);
+		memset(reset_pkt, 0x7f, 8);
+		reset_pkt[8] = 0x80;
+		reset_pkt[9] = (5 << 4) | ((sizeof(reset_payload) >> 8) & 0x0f);
+		reset_pkt[10] = sizeof(reset_payload) & 0xff;
+		reset_pkt[11] = (reset_pkt[8] + reset_pkt[9] + reset_pkt[10]) & 0xff;
+		memcpy(reset_pkt + 12, reset_payload, sizeof(reset_payload));
+		crc = me173x_stp_crc16(reset_payload, sizeof(reset_payload));
+		reset_pkt[12 + sizeof(reset_payload)] = crc & 0xff;
+		reset_pkt[12 + sizeof(reset_payload) + 1] = (crc >> 8) & 0xff;
+
+		ret = me173x_hif_send_raw(dev, reset_pkt, sizeof(reset_pkt));
+		dev_info(dev, "INBAND_RESET send ret=%d\n", ret);
+		msleep(200);
+		me173x_hif_blind_read(dev, "post-reset");
+
+		pfw_ret = request_firmware(&pfw, ME173X_MODEM_FW_PATCH, dev);
+		if (pfw_ret || !pfw || pfw->size <= 28 + 1000) {
+			dev_err(dev, "patch fw for fragment: ret=%d\n", pfw_ret);
+			goto frag_out;
 		}
-
-		/* fn2 probe: CCIR + CHLPCR own-bit behaviour. */
-		ret = me173x_sdio_readl(2, 0x0000, &v);
-		dev_info(dev, "fn2 CCIR=0x%08x ret=%d\n", v, ret);
-		if (!ret && (v & 0xffff) == 0x6628) {
-			ret = me173x_sdio_readl(2, 0x0004, &v);
-			dev_info(dev, "fn2 CHLPCR=0x%08x ret=%d\n", v, ret);
-			if (!ret) {
-				ret = me173x_sdio_writeb(2, 0x0005, 0x02);
-				udelay(200);
-				me173x_sdio_readl(2, 0x0004, &v);
-				dev_info(dev, "fn2 after CLR byte CHLPCR=0x%08x ret=%d\n",
-					 v, ret);
-			}
-		}
-
-		/* CIS dump (func0 space, pointer at CCCR 0x09-0x0b). */
-		cis = kmalloc(128, GFP_KERNEL);
-		if (cis) {
-			for (j = 0; j < 128; j++) {
-				ret = me173x_sdio_readb(0, 0x1000 + j, &cis[j]);
-				if (ret)
-					break;
-			}
-			dev_info(dev, "CIS ret=%d head=%64ph\n", ret, cis);
-			dev_info(dev, "CIS+64 ret=%d head=%64ph\n", ret, cis + 64);
-			kfree(cis);
-		}
-
-		/* FRAG0 TX on fn1 (correct header, CMD52), then diff. */
-		ret = request_firmware(&pfw, ME173X_MODEM_FW_PATCH, dev);
-		if (!ret && pfw && pfw->size > 28 + 1000) {
+		frag = kmalloc(5 + 1000, GFP_KERNEL);
+		if (!frag)
+			goto frag_out;
+		{
 			unsigned int cmdlen = 1 + 1000;
 
-			frag = kmalloc(5 + 1000, GFP_KERNEL);
-			if (frag) {
-				frag[0] = 0x01;
-				frag[1] = 0x01;
-				frag[2] = cmdlen & 0xff;
-				frag[3] = (cmdlen >> 8) & 0xff;
-				frag[4] = 0x01;
-				memcpy(frag + 5, pfw->data + 28, 1000);
-				ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
-							  ME173X_STP_SDIO_BLK_SIZE,
-							  true, false, true);
-				dev_info(dev, "scan FRAG0 send ret=%d\n", ret);
-				kfree(frag);
-			}
+			frag[0] = 0x01;
+			frag[1] = 0x01;
+			frag[2] = cmdlen & 0xff;
+			frag[3] = (cmdlen >> 8) & 0xff;
+			frag[4] = 0x01; /* WMT_PATCH_FRAG_1ST */
+			memcpy(frag + 5, pfw->data + 28, 1000);
 		}
+		ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
+					  ME173X_STP_SDIO_BLK_SIZE,
+					  true, false, false);
+		dev_info(dev, "FRAG0 send ret=%d\n", ret);
+		me173x_hif_sample(dev, "frag0", 30, 100);
+		ret = me173x_hif_poll_rx_owned(dev, "frag0");
+		dev_info(dev, "FRAG0 owned-rx ret=%d\n", ret);
+		me173x_hif_blind_read(dev, "frag0");
+		kfree(frag);
+frag_out:
 		if (pfw)
 			release_firmware(pfw);
-
-		/* FBR1 bytes 0x100-0x11f (block-size regs live at +0x10). */
-		for (j = 0; j < 32; j++) {
-			u8 bv = 0;
-
-			me173x_sdio_readb(1, 0x100 + j, &bv);
-			if (bv)
-				dev_info(dev, "FBR1[0x%02x]=0x%02x\n", j, bv);
-		}
-
-		msleep(1000);
-		for (j = 0; j < 16; j++) {
-			me173x_sdio_readl(1, j * 4, &post_words[j]);
-			if (post_words[j] != base_words[j])
-				dev_info(dev, "fn1 diff +0x%02x: 0x%08x -> 0x%08x\n",
-					 j * 4, base_words[j], post_words[j]);
-		}
-		dev_info(dev, "fn1 scan done\n");
-
-		/* Keep the reference patch_addr_cmd referenced. */
-		(void)patch_addr_cmd;
 	}
 
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);

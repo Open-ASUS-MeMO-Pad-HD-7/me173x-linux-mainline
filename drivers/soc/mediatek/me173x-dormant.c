@@ -1,154 +1,111 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * me173x-dormant - SPM sleep-timer ownership for ASUS MeMO Pad HD 7.
+ * me173x-dormant - take ownership of inherited GPT/SPM idle state.
  *
- * The bootloader leaves SPM_PCM_TIMER_VAL at 0xffffffff (the vendor
- * "disable" sentinel, only safe when the dormant driver reprograms
- * it on every idle entry).  We have no dormant idle path, so the
- * stale compare fires exactly at the 32-bit GPT counter wrap
- * (~330 s after the bootloader started it): the SPM HW gates the
- * cluster, the tick dies, and only external IRQs (KPD = WAKE_SRC_KP)
- * wake it for one quantum at a time.
- *
- * Like stock mt_dormant, take ownership of that timer: every 30 s
- * reprogram it to "now + 60 s" on the GPT freerun counter, so the
- * compare is always in the near future and the stale wrap match
- * never happens.  Built in (not a module) because the timer must
- * be managed from the earliest boot stages.
+ * LK/UEFI leaves GPT4 and GPT6 in freerun and GPT IRQ_EN bit 4 set.
+ * Their 32-bit counters run at 13 MHz and wrap after ~330 seconds.
+ * The mainline port has no vendor MCDI/DPIDLE entry path to manage
+ * these inherited timers, so stop all GPT channels once at boot,
+ * mask/ack their interrupts and explicitly disable the inherited
+ * SPM PCM timer.  No periodic work and no GPT reprogramming after
+ * probe: the ordinary ARM arch timer remains the Linux clockevent.
  */
-#include <linux/delay.h>
+#include <linux/bitops.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
-#include <linux/workqueue.h>
+#include <linux/sizes.h>
+
+#define ME173X_GPT_BASE		0x10008000
+#define ME173X_GPT_IRQ_EN	0x00
+#define ME173X_GPT_IRQ_ACK	0x08
+#define ME173X_GPT_CTRL(ch)	(0x10 * (ch))
+#define ME173X_GPT_CLK(ch)	(0x04 + 0x10 * (ch))
+#define ME173X_GPT_CNT(ch)	(0x08 + 0x10 * (ch))
+#define ME173X_GPT_CMP(ch)	(0x0c + 0x10 * (ch))
+#define ME173X_GPT_CTRL_CLEAR	BIT(1)
+#define ME173X_GPT_CHANNELS	6
 
 #define ME173X_SPM_BASE		0x10006000
+#define ME173X_SPM_PCM_CON1	0x314
 #define ME173X_SPM_PCM_TIMER_VAL 0x35c
-#define ME173X_GPT_BASE		0x10008000
-#define ME173X_GPT_CNT_CH4	(0x08 + 0x10 * 4)
-#define ME173X_GPT_CTRL_CH4	(0x10 * 4)
-#define ME173X_GPT_CTRL_OP_FREERUN (3 << 4)
-#define ME173X_GPT_CTRL_CLEAR	(1 << 1)
-#define ME173X_GPT_CTRL_ENABLE	(1 << 0)
-#define ME173X_GPT_RATE_HZ	13000000
-
-#define ME173X_DORMANT_PERIOD_MS	30000
-#define ME173X_DORMANT_AHEAD_S	60
+#define ME173X_SPM_PROJECT_CODE	0x0b16
+#define ME173X_SPM_CON1_CFG_KEY	(ME173X_SPM_PROJECT_CODE << 16)
+#define ME173X_SPM_CON1_TIMER_EN BIT(5)
 
 struct me173x_dormant {
 	struct device *dev;
-	void __iomem *spm_base;
-	void __iomem *gpt_base;
-	struct delayed_work work;
+	void __iomem *gpt;
+	void __iomem *spm;
 };
-
-static void me173x_dormant_reprogram(struct me173x_dormant *dorm)
-{
-	/*
-	 * The only GPT counter still running is ch4, started by the
-	 * bootloader (ch1/ch2/3/5 are stopped).  Its wrap at
-	 * 2^32/13MHz ~ 330 s is the death trigger in every kernel
-	 * configuration tried, via SPM HW logic that compares
-	 * against it.  Own it like stock dormant owns its wake
-	 * timer: restart the counter (CLEAR|ENABLE, freerun) and
-	 * program the SPM compare 60 s ahead of the fresh zero, so
-	 * neither the counter wrap nor a stale compare is ever
-	 * reached.  Refreshed every 30 s.
-	 */
-	u32 val = (u32)(ME173X_DORMANT_AHEAD_S * ME173X_GPT_RATE_HZ);
-	unsigned int ch;
-
-	/* Restart every GPT channel counter (preserve mode/enable):
-	 * whichever channel the bootloader/UEFI left running, its
-	 * wrap must never be reached.  Channel 0 CTRL aliases the
-	 * global IRQ_EN register, so start from channel 1. */
-	for (ch = 1; ch <= 7; ch++) {
-		u32 ctrl = readl(dorm->gpt_base + 0x10 * ch);
-
-		writel(ctrl | ME173X_GPT_CTRL_CLEAR,
-		       dorm->gpt_base + 0x10 * ch);
-	}
-	readl(dorm->gpt_base + ME173X_GPT_CTRL_CH4);
-	writel(val, dorm->spm_base + ME173X_SPM_PCM_TIMER_VAL);
-	readl(dorm->spm_base + ME173X_SPM_PCM_TIMER_VAL);
-	dev_info(dorm->dev, "SPM timer armed +%ds GPT ch4 cnt=0x%08x val=0x%08x\n",
-		 ME173X_DORMANT_AHEAD_S,
-		 readl(dorm->gpt_base + ME173X_GPT_CNT_CH4), val);
-}
-
-static void me173x_dormant_work(struct work_struct *work)
-{
-	struct me173x_dormant *dorm = container_of(to_delayed_work(work),
-						  struct me173x_dormant, work);
-
-	me173x_dormant_reprogram(dorm);
-	schedule_delayed_work(&dorm->work,
-			      msecs_to_jiffies(ME173X_DORMANT_PERIOD_MS));
-}
 
 static int me173x_dormant_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct me173x_dormant *dorm;
+	struct me173x_dormant *d;
+	unsigned int ch;
+	u32 con1;
 
-	dorm = devm_kzalloc(dev, sizeof(*dorm), GFP_KERNEL);
-	if (!dorm)
+	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
+	if (!d)
 		return -ENOMEM;
-	dorm->dev = dev;
-	INIT_DELAYED_WORK(&dorm->work, me173x_dormant_work);
+	d->dev = dev;
 
-	/* Shared register blocks (also used by the SPM regulator and
-	 * the disabled GPT driver); map without requesting regions.
+	/* Shared register blocks: map without requesting regions. */
+	d->gpt = devm_ioremap(dev, ME173X_GPT_BASE, SZ_4K);
+	if (!d->gpt)
+		return -ENOMEM;
+	d->spm = devm_ioremap(dev, ME173X_SPM_BASE, SZ_4K);
+	if (!d->spm)
+		return -ENOMEM;
+
+	dev_info(dev, "inherited GPT IRQ_EN=0x%08x\n",
+		 readl(d->gpt + ME173X_GPT_IRQ_EN));
+	for (ch = 1; ch <= ME173X_GPT_CHANNELS; ch++)
+		dev_info(dev, "inherited GPT%u CTRL=0x%08x CLK=0x%08x CNT=0x%08x CMP=0x%08x\n",
+			 ch, readl(d->gpt + ME173X_GPT_CTRL(ch)),
+			 readl(d->gpt + ME173X_GPT_CLK(ch)),
+			 readl(d->gpt + ME173X_GPT_CNT(ch)),
+			 readl(d->gpt + ME173X_GPT_CMP(ch)));
+
+	/* Stop all six GPT channels once; don't reset counters in a
+	 * periodic worker and don't touch the ARM architected timer.
 	 */
-	dorm->spm_base = devm_ioremap(dev, ME173X_SPM_BASE, SZ_4K);
-	if (!dorm->spm_base)
-		return -ENOMEM;
-	dorm->gpt_base = devm_ioremap(dev, ME173X_GPT_BASE, SZ_4K);
-	if (!dorm->gpt_base)
-		return -ENOMEM;
+	for (ch = 1; ch <= ME173X_GPT_CHANNELS; ch++) {
+		writel(ME173X_GPT_CTRL_CLEAR,
+		       d->gpt + ME173X_GPT_CTRL(ch));
+		readl(d->gpt + ME173X_GPT_CTRL(ch));
+	}
+	writel(0, d->gpt + ME173X_GPT_IRQ_EN);
+	writel(0x3f, d->gpt + ME173X_GPT_IRQ_ACK);
+	readl(d->gpt + ME173X_GPT_IRQ_EN);
 
-	platform_set_drvdata(pdev, dorm);
+	/* The 0xffffffff PCM timer value is only the vendor's disabled
+	 * sentinel when CON1.PCM_TIMER_EN is clear.  Clear that enable
+	 * explicitly, retaining the other firmware/programmed CON1 bits.
+	 */
+	con1 = readl(d->spm + ME173X_SPM_PCM_CON1);
+	writel(ME173X_SPM_CON1_CFG_KEY |
+	       (con1 & ~ME173X_SPM_CON1_TIMER_EN),
+	       d->spm + ME173X_SPM_PCM_CON1);
+	readl(d->spm + ME173X_SPM_PCM_CON1);
+	writel(0xffffffffU, d->spm + ME173X_SPM_PCM_TIMER_VAL);
+	readl(d->spm + ME173X_SPM_PCM_TIMER_VAL);
 
-	me173x_dormant_reprogram(dorm);
-	schedule_delayed_work(&dorm->work,
-			      msecs_to_jiffies(ME173X_DORMANT_PERIOD_MS));
+	for (ch = 1; ch <= ME173X_GPT_CHANNELS; ch++)
+		dev_info(dev, "owned GPT%u CTRL=0x%08x CNT=0x%08x\n",
+			 ch, readl(d->gpt + ME173X_GPT_CTRL(ch)),
+			 readl(d->gpt + ME173X_GPT_CNT(ch)));
+	dev_info(dev, "GPT IRQ_EN=0x%08x SPM PCM_CON1=0x%08x TIMER_VAL=0x%08x; inherited idle timers disarmed\n",
+		 readl(d->gpt + ME173X_GPT_IRQ_EN),
+		 readl(d->spm + ME173X_SPM_PCM_CON1),
+		 readl(d->spm + ME173X_SPM_PCM_TIMER_VAL));
 
-	dev_info(dev, "SPM sleep timer owned (reprogram every %d ms)\n",
-		 ME173X_DORMANT_PERIOD_MS);
+	platform_set_drvdata(pdev, d);
 	return 0;
 }
-
-static void me173x_dormant_remove(struct platform_device *pdev)
-{
-	struct me173x_dormant *dorm = platform_get_drvdata(pdev);
-
-	cancel_delayed_work_sync(&dorm->work);
-}
-
-static int me173x_dormant_suspend(struct device *dev)
-{
-	struct me173x_dormant *dorm = dev_get_drvdata(dev);
-
-	cancel_delayed_work_sync(&dorm->work);
-	return 0;
-}
-
-static int me173x_dormant_resume(struct device *dev)
-{
-	struct me173x_dormant *dorm = dev_get_drvdata(dev);
-
-	me173x_dormant_reprogram(dorm);
-	schedule_delayed_work(&dorm->work,
-			      msecs_to_jiffies(ME173X_DORMANT_PERIOD_MS));
-	return 0;
-}
-
-static const struct dev_pm_ops me173x_dormant_pm_ops = {
-	.suspend = me173x_dormant_suspend,
-	.resume = me173x_dormant_resume,
-};
 
 static const struct of_device_id me173x_dormant_of_match[] = {
 	{ .compatible = "me173x,dormant" },
@@ -158,14 +115,12 @@ MODULE_DEVICE_TABLE(of, me173x_dormant_of_match);
 
 static struct platform_driver me173x_dormant_driver = {
 	.probe = me173x_dormant_probe,
-	.remove = me173x_dormant_remove,
 	.driver = {
 		.name = "me173x-dormant",
 		.of_match_table = me173x_dormant_of_match,
-		.pm = &me173x_dormant_pm_ops,
 	},
 };
 builtin_platform_driver(me173x_dormant_driver);
 
-MODULE_DESCRIPTION("ME173X SPM dormant timer ownership");
+MODULE_DESCRIPTION("ME173X inherited GPT/SPM idle-state ownership");
 MODULE_LICENSE("GPL");

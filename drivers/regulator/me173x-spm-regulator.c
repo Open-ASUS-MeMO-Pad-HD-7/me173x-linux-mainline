@@ -34,6 +34,9 @@
 #define ME173X_SPM_PCM_EVENT_REG_STA	0x3c0
 #define ME173X_SPM_PCM_FSM_STA		0x3c4
 #define ME173X_SPM_SLEEP_TIMER_STA	0x720
+#define ME173X_SPM_AP_STANBY_CON	0x608
+#define ME173X_SPM_PWR_STATUS		0x60c
+#define ME173X_SPM_PWR_STATUS_S		0x610
 #define ME173X_GPT_BASE			0x10008000
 #define ME173X_SPM_PROJECT_CODE		0x0b16
 
@@ -180,6 +183,9 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 			{ "PCM_EVENT_STA", ME173X_SPM_PCM_EVENT_REG_STA },
 			{ "PCM_FSM_STA", ME173X_SPM_PCM_FSM_STA },
 			{ "SLEEP_TIMER_STA", ME173X_SPM_SLEEP_TIMER_STA },
+			{ "AP_STANBY_CON", ME173X_SPM_AP_STANBY_CON },
+			{ "PWR_STATUS", ME173X_SPM_PWR_STATUS },
+			{ "PWR_STATUS_S", ME173X_SPM_PWR_STATUS_S },
 		};
 		unsigned int i;
 		u32 key = ME173X_SPM_PROJECT_CODE << 16;
@@ -215,15 +221,16 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 		 * Linux does not use the GPT any more (arch timer +
 		 * arch counter cover everything after the DT disable).
 		 */
+		void __iomem *gpt = NULL;
+
 		{
-			void __iomem *gpt = devm_ioremap(dev, ME173X_GPT_BASE,
-							 0x80);
+			gpt = devm_ioremap(dev, ME173X_GPT_BASE, 0x80);
 			unsigned int ch;
 
 			if (gpt) {
 				dev_info(dev, "GPT IRQ_EN=0x%08x ACK=0x%08x\n",
 					 readl(gpt + 0x00), readl(gpt + 0x08));
-				for (ch = 1; ch <= 2; ch++)
+				for (ch = 1; ch <= 5; ch++)
 					dev_info(dev, "GPT ch%u CTRL=0x%08x CLK=0x%08x CNT=0x%08x CMP=0x%08x\n",
 						 ch,
 						 readl(gpt + 0x10 * ch),
@@ -235,10 +242,33 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 				dev_info(dev, "GPT IRQs masked, pending acked\n");
 			}
 		}
-		/* Disarm the SPM PCM timer compare (if armed by LK). */
-		writel(0, reg->regs + ME173X_SPM_PCM_TIMER_VAL);
+		/*
+		 * Disarm the SPM sleep timer properly: vendor dormant
+		 * reprograms TIMER_VAL on every idle entry with the
+		 * next tick deadline, so the 0xffffffff sentinel the
+		 * bootloader left never fires there.  We never enter
+		 * dormant, so the stale compare fires exactly at the
+		 * GPT counter wrap (~330 s) and the SPM HW gates the
+		 * cluster: tick dies, KPD (WAKE_SRC_KP) wakes one
+		 * quantum at a time.  Restore the sentinel, keep the
+		 * timer enable bit clear, disable dormant power gating
+		 * (CLK_CON bit14) and stop GPT channel 5 outright.
+		 */
+		writel(0xffffffffU, reg->regs + ME173X_SPM_PCM_TIMER_VAL);
 		readl(reg->regs + ME173X_SPM_PCM_TIMER_VAL);
-		dev_info(dev, "SPM PCM_TIMER_VAL cleared\n");
+		{
+			u32 v = readl(reg->regs + ME173X_SPM_CLK_CON);
+
+			writel(v | BIT(14), reg->regs + ME173X_SPM_CLK_CON);
+			readl(reg->regs + ME173X_SPM_CLK_CON);
+			dev_info(dev, "CLK_CON dormant-pwr-disable set (was 0x%08x)\n", v);
+		}
+		if (gpt) {
+			writel(0, gpt + 0x10 * 5);
+			readl(gpt + 0x10 * 5);
+			dev_info(dev, "GPT ch5 stopped\n");
+		}
+		dev_info(dev, "SPM sleep timer disarmed\n");
 	}
 
 	pr_err("me173x-spm: dvfs_con raw=0x%x\n",

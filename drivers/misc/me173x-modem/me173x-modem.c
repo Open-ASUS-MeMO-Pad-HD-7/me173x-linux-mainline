@@ -529,7 +529,7 @@ static int me173x_modem_work(void *data)
 					 pfw->data[18] | (pfw->data[19] << 8));
 				ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
 							  true, true, false,
-							  true);
+							  false);
 				dev_info(dev, "FRAG0 send ret=%d\n", ret);
 				me173x_hif_sample(dev, "frag0", 20, 50);
 				ret = me173x_hif_poll_rx_owned(dev, "frag0");

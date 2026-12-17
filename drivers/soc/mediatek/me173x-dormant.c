@@ -27,7 +27,11 @@
 #define ME173X_SPM_BASE		0x10006000
 #define ME173X_SPM_PCM_TIMER_VAL 0x35c
 #define ME173X_GPT_BASE		0x10008000
-#define ME173X_GPT_CNT_CH2	(0x08 + 0x10 * 2)
+#define ME173X_GPT_CNT_CH4	(0x08 + 0x10 * 4)
+#define ME173X_GPT_CTRL_CH4	(0x10 * 4)
+#define ME173X_GPT_CTRL_OP_FREERUN (3 << 4)
+#define ME173X_GPT_CTRL_CLEAR	(1 << 1)
+#define ME173X_GPT_CTRL_ENABLE	(1 << 0)
 #define ME173X_GPT_RATE_HZ	13000000
 
 #define ME173X_DORMANT_PERIOD_MS	30000
@@ -42,12 +46,27 @@ struct me173x_dormant {
 
 static void me173x_dormant_reprogram(struct me173x_dormant *dorm)
 {
-	u32 cnt = readl(dorm->gpt_base + ME173X_GPT_CNT_CH2);
-	u32 val = cnt + (u32)(ME173X_DORMANT_AHEAD_S * ME173X_GPT_RATE_HZ);
+	/*
+	 * The only GPT counter still running is ch4, started by the
+	 * bootloader (ch1/ch2/3/5 are stopped).  Its wrap at
+	 * 2^32/13MHz ~ 330 s is the death trigger in every kernel
+	 * configuration tried, via SPM HW logic that compares
+	 * against it.  Own it like stock dormant owns its wake
+	 * timer: restart the counter (CLEAR|ENABLE, freerun) and
+	 * program the SPM compare 60 s ahead of the fresh zero, so
+	 * neither the counter wrap nor a stale compare is ever
+	 * reached.  Refreshed every 30 s.
+	 */
+	u32 val = (u32)(ME173X_DORMANT_AHEAD_S * ME173X_GPT_RATE_HZ);
 
+	writel(ME173X_GPT_CTRL_OP_FREERUN | ME173X_GPT_CTRL_CLEAR |
+	       ME173X_GPT_CTRL_ENABLE,
+	       dorm->gpt_base + ME173X_GPT_CTRL_CH4);
+	readl(dorm->gpt_base + ME173X_GPT_CTRL_CH4);
 	writel(val, dorm->spm_base + ME173X_SPM_PCM_TIMER_VAL);
 	readl(dorm->spm_base + ME173X_SPM_PCM_TIMER_VAL);
-	dev_dbg(dorm->dev, "SPM timer: cnt=0x%08x val=0x%08x\n", cnt, val);
+	dev_dbg(dorm->dev, "SPM timer armed +%ds (val=0x%08x)\n",
+		ME173X_DORMANT_AHEAD_S, val);
 }
 
 static void me173x_dormant_work(struct work_struct *work)

@@ -481,47 +481,91 @@ static int me173x_modem_work(void *data)
 	ret = me173x_sdio_readl(1, ME173X_HIF_CHISR, &reg);
 	dev_info(dev, "HIF CHISR after init=0x%08x err=%d\n", reg, ret);
 
-	/* FRAG0-first test: the ROM patch loader may only answer
-	 * patch fragment commands, and only as the very first packet
-	 * it ever sees.  Send fragment 0 of mt6628_patch_e2_hdr.bin
-	 * (correct [01][01][len_lo][len_hi][flag] header, CMD52) and
-	 * watch for WMT_PATCH_EVT {02,01,01,00,00}.
+	/* Register-map scan: dump fn1 words 0x00-0x3f before/after a
+	 * FRAG0 TX and log every change (a reply or MCU-written state
+	 * must appear somewhere), probe fn2 CCIR/CHLPCR in case STP
+	 * lives there, and dump the CIS for the function list.
 	 */
 	{
+		static const u8 patch_addr_cmd[] = {
+			0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
+			0xD4, 0x01, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x00,
+			0xff, 0xff, 0xff, 0xff
+		};
+		u32 base_words[16], post_words[16];
 		const struct firmware *pfw = NULL;
-		u8 *frag = NULL;
-		int pfw_ret;
+		u8 *frag = NULL, *cis = NULL;
+		unsigned int j;
+		u32 v = 0;
 
-		pfw_ret = request_firmware(&pfw, ME173X_MODEM_FW_PATCH, dev);
-		if (pfw_ret || !pfw || pfw->size <= 28 + 1000) {
-			dev_err(dev, "patch fw for fragment: ret=%d\n", pfw_ret);
-			goto frag_out;
+		for (j = 0; j < 16; j++) {
+			me173x_sdio_readl(1, j * 4, &base_words[j]);
+			dev_info(dev, "fn1 pre  +0x%02x = 0x%08x\n",
+				 j * 4, base_words[j]);
 		}
-		frag = kmalloc(5 + 1000, GFP_KERNEL);
-		if (!frag)
-			goto frag_out;
-		{
+
+		/* fn2 probe: CCIR + CHLPCR own-bit behaviour. */
+		ret = me173x_sdio_readl(2, 0x0000, &v);
+		dev_info(dev, "fn2 CCIR=0x%08x ret=%d\n", v, ret);
+		if (!ret && (v & 0xffff) == 0x6628) {
+			ret = me173x_sdio_readl(2, 0x0004, &v);
+			dev_info(dev, "fn2 CHLPCR=0x%08x ret=%d\n", v, ret);
+			if (!ret) {
+				ret = me173x_sdio_writeb(2, 0x0005, 0x02);
+				udelay(200);
+				me173x_sdio_readl(2, 0x0004, &v);
+				dev_info(dev, "fn2 after CLR byte CHLPCR=0x%08x ret=%d\n",
+					 v, ret);
+			}
+		}
+
+		/* CIS dump (func0 space, pointer at CCCR 0x09-0x0b). */
+		cis = kmalloc(128, GFP_KERNEL);
+		if (cis) {
+			for (j = 0; j < 128; j++) {
+				ret = me173x_sdio_readb(0, 0x1000 + j, &cis[j]);
+				if (ret)
+					break;
+			}
+			dev_info(dev, "CIS ret=%d head=%64ph\n", ret, cis);
+			dev_info(dev, "CIS+64 ret=%d head=%64ph\n", ret, cis + 64);
+			kfree(cis);
+		}
+
+		/* FRAG0 TX on fn1 (correct header, CMD52), then diff. */
+		ret = request_firmware(&pfw, ME173X_MODEM_FW_PATCH, dev);
+		if (!ret && pfw && pfw->size > 28 + 1000) {
 			unsigned int cmdlen = 1 + 1000;
 
-			frag[0] = 0x01;
-			frag[1] = 0x01;
-			frag[2] = cmdlen & 0xff;
-			frag[3] = (cmdlen >> 8) & 0xff;
-			frag[4] = 0x01; /* WMT_PATCH_FRAG_1ST */
-			memcpy(frag + 5, pfw->data + 28, 1000);
+			frag = kmalloc(5 + 1000, GFP_KERNEL);
+			if (frag) {
+				frag[0] = 0x01;
+				frag[1] = 0x01;
+				frag[2] = cmdlen & 0xff;
+				frag[3] = (cmdlen >> 8) & 0xff;
+				frag[4] = 0x01;
+				memcpy(frag + 5, pfw->data + 28, 1000);
+				ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
+							  ME173X_STP_SDIO_BLK_SIZE,
+							  true, false, false);
+				dev_info(dev, "scan FRAG0 send ret=%d\n", ret);
+				kfree(frag);
+			}
 		}
-		ret = me173x_stp_send_wmt(dev, frag, 5 + 1000,
-					  ME173X_STP_SDIO_BLK_SIZE,
-					  true, false, false);
-		dev_info(dev, "FRAG0-first send ret=%d\n", ret);
-		me173x_hif_sample(dev, "frag0-first", 30, 100);
-		ret = me173x_hif_poll_rx_owned(dev, "frag0-first");
-		dev_info(dev, "FRAG0-first owned-rx ret=%d\n", ret);
-		me173x_hif_blind_read(dev, "frag0-first");
-		kfree(frag);
-frag_out:
 		if (pfw)
 			release_firmware(pfw);
+
+		msleep(1000);
+		for (j = 0; j < 16; j++) {
+			me173x_sdio_readl(1, j * 4, &post_words[j]);
+			if (post_words[j] != base_words[j])
+				dev_info(dev, "fn1 diff +0x%02x: 0x%08x -> 0x%08x\n",
+					 j * 4, base_words[j], post_words[j]);
+		}
+		dev_info(dev, "fn1 scan done\n");
+
+		/* Keep the reference patch_addr_cmd referenced. */
+		(void)patch_addr_cmd;
 	}
 
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);

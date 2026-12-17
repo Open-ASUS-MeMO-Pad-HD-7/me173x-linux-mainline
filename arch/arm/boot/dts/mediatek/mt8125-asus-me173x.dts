@@ -55,8 +55,7 @@
 	soc {
 		kpd: keypad@10015000 {
 			compatible = "me173x,kpd";
-			reg = <0x10015000 0x20>, <0x10001000 0x1000>,
-			      <0x10003000 0x1000>;
+			reg = <0x10015000 0x20>;
 			interrupts = <GIC_SPI 129 IRQ_TYPE_EDGE_FALLING>;
 			wakeup-source;
 			status = "okay";

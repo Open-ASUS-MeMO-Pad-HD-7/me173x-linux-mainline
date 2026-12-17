@@ -24,9 +24,15 @@
 #define KP_PMIC		0x1c
 #define KP_DEBOUNCE_VAL	1024
 
-/* Clock ungate registers (DT resources 1 and 2). */
+/*
+ * Clock ungate registers.  INFRA (0x10001000) and PERICFG (0x10003000)
+ * are shared with the clock drivers, so map them with devm_ioremap()
+ * (no request_mem_region) instead of taking DT resources.
+ */
 #define INFRA_PDN_CLR_OFF	0x44	/* INFRA @ 0x10001000, bit16 = KP */
 #define PERI_PDN0_CLR_OFF	0x10	/* PERICFG @ 0x10003000 */
+#define INFRA_BASE		0x10001000
+#define PERICFG_BASE		0x10003000
 
 struct me173x_kpd_key {
 	int bit;
@@ -109,12 +115,12 @@ static int me173x_kpd_probe(struct platform_device *pdev)
 	if (IS_ERR(kpd->base))
 		return PTR_ERR(kpd->base);
 
-	infra = devm_platform_ioremap_resource(pdev, 1);
-	if (IS_ERR(infra))
-		return PTR_ERR(infra);
-	peri = devm_platform_ioremap_resource(pdev, 2);
-	if (IS_ERR(peri))
-		return PTR_ERR(peri);
+	infra = devm_ioremap(dev, INFRA_BASE, SZ_4K);
+	if (!infra)
+		return -ENOMEM;
+	peri = devm_ioremap(dev, PERICFG_BASE, SZ_4K);
+	if (!peri)
+		return -ENOMEM;
 
 	/* Ungate the keypad clocks (firmware leaves all PERI clocks on). */
 	writel(BIT(16), infra + INFRA_PDN_CLR_OFF);

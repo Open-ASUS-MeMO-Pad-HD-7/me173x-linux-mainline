@@ -40,6 +40,7 @@
 #include <kernel/event.h>
 #include <platform/mt_irq.h>
 #include <config.h>
+#include <linux/sched.h>
 
 #define CMD_RETRIES        (5)
 #define CMD_TIMEOUT        (100) /* 100ms */
@@ -922,6 +923,8 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
             g_int_status[host->id] &= ~intrs;
             break;
         }
+        if ((poll & 0x3fff) == 0)
+            cond_resched(); /* LK poll loop: yield on SMP */
         if (++poll > 1000000) {
             printf("[SD%d] INT timeout: want 0x%x have 0x%x\n", host->id, intrs, MSDC_READ32(MSDC_INT));
             return 0;

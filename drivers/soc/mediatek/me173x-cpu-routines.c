@@ -425,14 +425,26 @@ static void me173x_wfi(void)
 	asm volatile("wfi" ::: "memory");
 }
 
+/* Stock DPIDLE is a system-wide state (mt_idle/mc-scheduler only
+ * enters it when every CPU is idle).  Gate the ritual the same
+ * way: only the last CPU to enter runs it; everyone else plain
+ * WFI.  Without the gate, a sibling CPU's ritual (PERI DCM / MCI
+ * snoop / SPM programming) disturbs live work on other CPUs -
+ * observed as MSDC init polling a gated/snoopless MSDC3 forever.
+ */
+static atomic_t me173x_idle_count = ATOMIC_INIT(0);
+
 static int me173x_enter_dpidle(struct cpuidle_device *dev,
 			       struct cpuidle_driver *drv, int index)
 {
 	u64 start = local_clock();
 	int ret;
+	int online = num_online_cpus();
+	int cnt = atomic_inc_return(&me173x_idle_count);
 
-	if (!spin_trylock(&me173x_routines->ritual_lock)) {
+	if (cnt < online || !spin_trylock(&me173x_routines->ritual_lock)) {
 		me173x_wfi();
+		atomic_dec(&me173x_idle_count);
 		dev->last_residency_ns = local_clock() - start;
 		return index;
 	}
@@ -442,6 +454,7 @@ static int me173x_enter_dpidle(struct cpuidle_device *dev,
 	if (spm_request_uart_to_sleep()) {
 		spm_clean_after_wakeup();
 		spin_unlock(&me173x_routines->ritual_lock);
+		atomic_dec(&me173x_idle_count);
 		dev->last_residency_ns = local_clock() - start;
 		return index;
 	}
@@ -463,6 +476,7 @@ static int me173x_enter_dpidle(struct cpuidle_device *dev,
 		 spm_read(SPM_SLEEP_CPU_WAKEUP_EVENT));
 	spm_clean_after_wakeup();
 	spin_unlock(&me173x_routines->ritual_lock);
+	atomic_dec(&me173x_idle_count);
 
 	ret = index;
 	dev->last_residency_ns = local_clock() - start;

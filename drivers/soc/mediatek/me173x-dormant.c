@@ -4,11 +4,17 @@
  *
  * LK/UEFI leaves GPT4 and GPT6 in freerun and GPT IRQ_EN bit 4 set.
  * Their 32-bit counters run at 13 MHz and wrap after ~330 seconds.
- * The mainline port has no vendor MCDI/DPIDLE entry path to manage
- * these inherited timers, so stop all GPT channels once at boot,
- * mask/ack their interrupts and explicitly disable the inherited
- * SPM PCM timer.  No periodic work and no GPT reprogramming after
- * probe: the ordinary ARM arch timer remains the Linux clockevent.
+ * Ownership mirrors stock mt_gpt_init(): timer-mediatek owns GPT1
+ * (clockevent) and GPT2 (clocksource) exactly as in Android, and
+ * this driver applies the exact stock __gpt_reset() sequence
+ * (stop, mask+ack IRQ, CLK=0, clear counter while stopped,
+ * CMP/CMPH=0) to GPT3-GPT6, the channels Linux does not use:
+ * GPT3 syscnt-assist and GPT6 syscnt are covered by the ARM arch
+ * counter in mainline, GPT4/GPT5 are the stock dormant one-shot
+ * timers and stay stopped because mainline has no MCDI/DPIDLE
+ * entry path to arm them.  The inherited SPM PCM timer enable is
+ * cleared and its sentinel restored.  No periodic work and no
+ * GPT reprogramming after probe.
  */
 #include <linux/bitops.h>
 #include <linux/io.h>
@@ -70,15 +76,17 @@ static int me173x_dormant_probe(struct platform_device *pdev)
 			 readl(d->gpt + ME173X_GPT_CNT(ch)),
 			 readl(d->gpt + ME173X_GPT_CMP(ch)));
 
-	/* Mirror the stock __gpt_reset() for every channel, in
-	 * order: stop, mask+ack its IRQ, CLK=0, clear counter while
-	 * stopped, CMP=0 (and CMPH=0 for the 64-bit GPT6).  The
-	 * previous one-shot version wrote CLEAR to still-running
-	 * counters (counter jumps to 0 under a pending compare),
-	 * which glitched the SPM timer and hung the boot.  Channels
-	 * stay stopped afterwards: the arch timer does all Linux
-	 * clockevent/clocksource/sched_clock duty, as in stock
-	 * after GPT1 is freed for dormant use.
+	/* Mirror the stock __gpt_reset() for the channels Linux
+	 * does not use (GPT3 assist, GPT4/GPT5 dormant timers, GPT6
+	 * syscnt), in order: stop, mask+ack its IRQ, CLK=0, clear
+	 * counter while stopped, CMP=0 (and CMPH=0 for the 64-bit
+	 * GPT6).  The previous one-shot version wrote CLEAR to
+	 * still-running counters (counter jumps to 0 under a pending
+	 * compare), which glitched the SPM timer and hung the boot.
+	 * GPT1/GPT2 stay owned by timer-mediatek (clockevent and
+	 * clocksource, exactly as in stock); the arch timer remains
+	 * the active tick device by rating.  Leaving the LK-started
+	 * GPT4/GPT6 freerun counters alive is what fired at ~330 s.
 	 */
 	for (ch = 3; ch <= ME173X_GPT_CHANNELS; ch++) {
 		u32 irq_en = readl(d->gpt + ME173X_GPT_IRQ_EN);

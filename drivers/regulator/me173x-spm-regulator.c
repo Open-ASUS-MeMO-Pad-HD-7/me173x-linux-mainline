@@ -37,7 +37,6 @@
 #define ME173X_SPM_AP_STANBY_CON	0x608
 #define ME173X_SPM_PWR_STATUS		0x60c
 #define ME173X_SPM_PWR_STATUS_S		0x610
-#define ME173X_GPT_BASE			0x10008000
 #define ME173X_SPM_PROJECT_CODE		0x0b16
 
 struct me173x_spm_reg {
@@ -208,67 +207,20 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 		SPM_SYNC_WRITEL(0x0008, ME173X_SPM_SLEEP_ISR_MASK);
 		SPM_SYNC_WRITEL(0x0018, ME173X_SPM_SLEEP_ISR_STATUS);
 #undef SPM_SYNC_WRITEL
-		dev_info(dev, "SPM PCM reset to vendor init state\n");
 
 		/*
-		 * GPT dump + IRQ mask: the 32-bit GPT counters wrap at
-		 * ~330 s (started by LK) and the machine dies at that
-		 * instant in every configuration tried (GPT sched_clock
-		 * removed, GPT driver disabled in DT).  Log the GPT
-		 * channel state as left by the bootloader, then mask
-		 * all GPT IRQs and ack any pending ones so a compare
-		 * match at wrap cannot storm the CPU via SPI113.
-		 * Linux does not use the GPT any more (arch timer +
-		 * arch counter cover everything after the DT disable).
+		 * GPT ownership is NOT handled here any more: GPT1/GPT2
+		 * belong to timer-mediatek (clockevent/clocksource, as
+		 * in stock) and GPT3-GPT6 are reset with the exact
+		 * stock __gpt_reset sequence by me173x-dormant.  A
+		 * blanket "mask all GPT IRQs + stop one channel" here
+		 * fought both owners and still left the LK-started
+		 * freerun counters (GPT4/GPT6) wrapping at ~330 s.
+		 * The SPM PCM timer sentinel/enable is owned by
+		 * me173x-dormant for the same reason; this driver only
+		 * does the stock spm_module_init() PCM reset above.
 		 */
-		void __iomem *gpt = NULL;
-
-		{
-			gpt = devm_ioremap(dev, ME173X_GPT_BASE, 0x80);
-			unsigned int ch;
-
-			if (gpt) {
-				dev_info(dev, "GPT IRQ_EN=0x%08x ACK=0x%08x\n",
-					 readl(gpt + 0x00), readl(gpt + 0x08));
-				for (ch = 0; ch <= 7; ch++)
-					dev_info(dev, "GPT ch%u CTRL=0x%08x CLK=0x%08x CNT=0x%08x CMP=0x%08x\n",
-						 ch,
-						 readl(gpt + 0x10 * ch),
-						 readl(gpt + 0x04 + 0x10 * ch),
-						 readl(gpt + 0x08 + 0x10 * ch),
-						 readl(gpt + 0x0c + 0x10 * ch));
-				writel(0x3f, gpt + 0x08);
-				writel(0, gpt + 0x00);
-				dev_info(dev, "GPT IRQs masked, pending acked\n");
-			}
-		}
-		/*
-		 * Disarm the SPM sleep timer properly: vendor dormant
-		 * reprograms TIMER_VAL on every idle entry with the
-		 * next tick deadline, so the 0xffffffff sentinel the
-		 * bootloader left never fires there.  We never enter
-		 * dormant, so the stale compare fires exactly at the
-		 * GPT counter wrap (~330 s) and the SPM HW gates the
-		 * cluster: tick dies, KPD (WAKE_SRC_KP) wakes one
-		 * quantum at a time.  Restore the sentinel, keep the
-		 * timer enable bit clear, disable dormant power gating
-		 * (CLK_CON bit14) and stop GPT channel 5 outright.
-		 */
-		writel(0xffffffffU, reg->regs + ME173X_SPM_PCM_TIMER_VAL);
-		readl(reg->regs + ME173X_SPM_PCM_TIMER_VAL);
-		{
-			u32 v = readl(reg->regs + ME173X_SPM_CLK_CON);
-
-			writel(v | BIT(14), reg->regs + ME173X_SPM_CLK_CON);
-			readl(reg->regs + ME173X_SPM_CLK_CON);
-			dev_info(dev, "CLK_CON dormant-pwr-disable set (was 0x%08x)\n", v);
-		}
-		if (gpt) {
-			writel(0, gpt + 0x10 * 5);
-			readl(gpt + 0x10 * 5);
-			dev_info(dev, "GPT ch5 stopped\n");
-		}
-		dev_info(dev, "SPM sleep timer disarmed\n");
+		dev_info(dev, "SPM PCM reset to vendor init state; GPT/SPM timer ownership left to timer-mediatek + me173x-dormant\n");
 	}
 
 	pr_err("me173x-spm: dvfs_con raw=0x%x\n",

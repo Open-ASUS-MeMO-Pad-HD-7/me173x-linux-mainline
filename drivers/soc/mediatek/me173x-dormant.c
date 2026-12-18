@@ -1,22 +1,35 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * me173x-dormant - take ownership of inherited GPT/SPM idle state.
+ * me173x-dormant - one-time disarm of bootloader-armed GPT/SPM timers.
  *
- * LK/UEFI leaves GPT4 and GPT6 in freerun and GPT IRQ_EN bit 4 set.
- * Their 32-bit counters run at 13 MHz and wrap after ~330 seconds.
- * Ownership mirrors stock mt_gpt_init(): timer-mediatek owns GPT1
- * (clockevent) and GPT2 (clocksource) exactly as in Android, and
- * this driver applies the exact stock __gpt_reset() sequence
- * (stop, mask+ack IRQ, CLK=0, clear counter while stopped,
- * CMP/CMPH=0) to GPT3-GPT6, the channels Linux does not use:
- * GPT3 syscnt-assist and GPT6 syscnt are covered by the ARM arch
- * counter in mainline, GPT4/GPT5 are the stock dormant one-shot
- * timers and stay stopped because mainline has no MCDI/DPIDLE
- * entry path to arm them.  The inherited SPM PCM timer enable is
- * cleared and its sentinel restored.  No periodic work and no
- * GPT reprogramming after probe.
+ * Base: last known-booting configuration (4050ad8f5).  The periodic
+ * 30 s GPT-counter clearing worker of that version is removed: it
+ * jumped the running counters under the SPM compare and caused
+ * tick-aligned stalls, and the machine still died at ~330 s.
+ *
+ * The bootloader (LK/UEFI) leaves GPT4 (0x40) and GPT6 (0x60) in
+ * freerun at 13 MHz; their 32-bit counters wrap ~330 s after the
+ * bootloader started them, and the SPM PCM timer compare left at
+ * 0xffffffff is stale.  We have no dormant idle path to reprogram
+ * them per entry like stock, so disarm them once, exactly with the
+ * stock __gpt_reset() sequence (stop, mask+ack IRQ, CLK=0, clear
+ * counter while stopped, CMP=0):
+ *
+ *  - GPT6 (syscnt): reset and left stopped.  Mainline never reads
+ *    it; the arch counter covers the role.
+ *  - GPT4: reset, then restarted freerun from zero with
+ *    CMP=0xffffffff and its IRQ masked.  GPT4 is the counter the
+ *    bootloader/UEFI uses as uptime (GPT4_DAT) and the one left
+ *    running for us; keep it running from a known zero instead of
+ *    wrapping mid-boot under a stale compare.  Its IRQ stays
+ *    masked (the SPM regulator also masks all GPT IRQs at probe).
+ *  - SPM PCM timer: clear the TIMER_EN bit in CON1 (with the
+ *    config key) and restore the 0xffffffff sentinel.
+ *
+ * The GPT driver stays disabled in DT (arch timer is the tick,
+ * arch counter is sched_clock/clocksource), no periodic work, no
+ * further GPT/SPM timer programming after probe.
  */
-#include <linux/bitops.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -31,8 +44,10 @@
 #define ME173X_GPT_CLK(ch)	(0x04 + 0x10 * (ch))
 #define ME173X_GPT_CNT(ch)	(0x08 + 0x10 * (ch))
 #define ME173X_GPT_CMP(ch)	(0x0c + 0x10 * (ch))
+#define ME173X_GPT6_CMPH	(0x10 * 6 + 0x1c)
 #define ME173X_GPT_CTRL_CLEAR	BIT(1)
-#define ME173X_GPT_CHANNELS	6
+#define ME173X_GPT_CTRL_ENABLE	BIT(0)
+#define ME173X_GPT_OP_FREERUN	(3 << 4)
 
 #define ME173X_SPM_BASE		0x10006000
 #define ME173X_SPM_PCM_CON1	0x314
@@ -47,11 +62,26 @@ struct me173x_dormant {
 	void __iomem *spm;
 };
 
+/* Stock __gpt_reset() for one channel. */
+static void me173x_gpt_reset(void __iomem *gpt, unsigned int ch)
+{
+	u32 irq_en = readl(gpt + ME173X_GPT_IRQ_EN);
+
+	writel(0, gpt + ME173X_GPT_CTRL(ch));
+	writel(irq_en & ~(1U << (ch - 1)), gpt + ME173X_GPT_IRQ_EN);
+	writel(1U << (ch - 1), gpt + ME173X_GPT_IRQ_ACK);
+	writel(0, gpt + ME173X_GPT_CLK(ch));
+	writel(ME173X_GPT_CTRL_CLEAR, gpt + ME173X_GPT_CTRL(ch));
+	readl(gpt + ME173X_GPT_CTRL(ch));
+	writel(0, gpt + ME173X_GPT_CMP(ch));
+	if (ch == 6)
+		writel(0, gpt + ME173X_GPT6_CMPH);
+}
+
 static int me173x_dormant_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct me173x_dormant *d;
-	unsigned int ch;
 	u32 con1;
 
 	d = devm_kzalloc(dev, sizeof(*d), GFP_KERNEL);
@@ -67,47 +97,29 @@ static int me173x_dormant_probe(struct platform_device *pdev)
 	if (!d->spm)
 		return -ENOMEM;
 
-	dev_info(dev, "inherited GPT IRQ_EN=0x%08x\n",
+	dev_info(dev, "inherited GPT4 CTRL=0x%08x CNT=0x%08x CMP=0x%08x; GPT6 CTRL=0x%08x CNT=0x%08x CMP=0x%08x; IRQ_EN=0x%08x\n",
+		 readl(d->gpt + ME173X_GPT_CTRL(4)),
+		 readl(d->gpt + ME173X_GPT_CNT(4)),
+		 readl(d->gpt + ME173X_GPT_CMP(4)),
+		 readl(d->gpt + ME173X_GPT_CTRL(6)),
+		 readl(d->gpt + ME173X_GPT_CNT(6)),
+		 readl(d->gpt + ME173X_GPT_CMP(6)),
 		 readl(d->gpt + ME173X_GPT_IRQ_EN));
-	for (ch = 1; ch <= ME173X_GPT_CHANNELS; ch++)
-		dev_info(dev, "inherited GPT%u CTRL=0x%08x CLK=0x%08x CNT=0x%08x CMP=0x%08x\n",
-			 ch, readl(d->gpt + ME173X_GPT_CTRL(ch)),
-			 readl(d->gpt + ME173X_GPT_CLK(ch)),
-			 readl(d->gpt + ME173X_GPT_CNT(ch)),
-			 readl(d->gpt + ME173X_GPT_CMP(ch)));
 
-	/* Mirror the stock __gpt_reset() for the channels Linux
-	 * does not use (GPT3 assist, GPT4/GPT5 dormant timers, GPT6
-	 * syscnt), in order: stop, mask+ack its IRQ, CLK=0, clear
-	 * counter while stopped, CMP=0 (and CMPH=0 for the 64-bit
-	 * GPT6).  The previous one-shot version wrote CLEAR to
-	 * still-running counters (counter jumps to 0 under a pending
-	 * compare), which glitched the SPM timer and hung the boot.
-	 * GPT1/GPT2 stay owned by timer-mediatek (clockevent and
-	 * clocksource, exactly as in stock); the arch timer remains
-	 * the active tick device by rating.  Leaving the LK-started
-	 * GPT4/GPT6 freerun counters alive is what fired at ~330 s.
+	/* GPT6 syscnt: reset and leave stopped. */
+	me173x_gpt_reset(d->gpt, 6);
+
+	/* GPT4: reset, then restart freerun from zero (CMP at max,
+	 * IRQ masked) so the counter the bootloader left for uptime
+	 * keeps running from a known state.
 	 */
-	for (ch = 3; ch <= ME173X_GPT_CHANNELS; ch++) {
-		u32 irq_en = readl(d->gpt + ME173X_GPT_IRQ_EN);
+	me173x_gpt_reset(d->gpt, 4);
+	writel(0xffffffffU, d->gpt + ME173X_GPT_CMP(4));
+	writel(ME173X_GPT_OP_FREERUN | ME173X_GPT_CTRL_ENABLE,
+	       d->gpt + ME173X_GPT_CTRL(4));
+	readl(d->gpt + ME173X_GPT_CTRL(4));
 
-		writel(0, d->gpt + ME173X_GPT_CTRL(ch));
-		writel(irq_en & ~(1U << (ch - 1)),
-		       d->gpt + ME173X_GPT_IRQ_EN);
-		writel(1U << (ch - 1), d->gpt + ME173X_GPT_IRQ_ACK);
-		writel(0, d->gpt + ME173X_GPT_CLK(ch));
-		writel(ME173X_GPT_CTRL_CLEAR, d->gpt + ME173X_GPT_CTRL(ch));
-		readl(d->gpt + ME173X_GPT_CTRL(ch));
-		writel(0, d->gpt + ME173X_GPT_CMP(ch));
-		if (ch == 6)
-			writel(0, d->gpt + ME173X_GPT_CTRL(ch) + 0x1c);
-	}
-	readl(d->gpt + ME173X_GPT_IRQ_EN);
-
-	/* The 0xffffffff PCM timer value is only the vendor's disabled
-	 * sentinel when CON1.PCM_TIMER_EN is clear.  Clear that enable
-	 * explicitly, retaining the other firmware/programmed CON1 bits.
-	 */
+	/* Disarm the inherited SPM PCM sleep timer once. */
 	con1 = readl(d->spm + ME173X_SPM_PCM_CON1);
 	writel(ME173X_SPM_CON1_CFG_KEY |
 	       (con1 & ~ME173X_SPM_CON1_TIMER_EN),
@@ -116,11 +128,11 @@ static int me173x_dormant_probe(struct platform_device *pdev)
 	writel(0xffffffffU, d->spm + ME173X_SPM_PCM_TIMER_VAL);
 	readl(d->spm + ME173X_SPM_PCM_TIMER_VAL);
 
-	for (ch = 1; ch <= ME173X_GPT_CHANNELS; ch++)
-		dev_info(dev, "owned GPT%u CTRL=0x%08x CNT=0x%08x\n",
-			 ch, readl(d->gpt + ME173X_GPT_CTRL(ch)),
-			 readl(d->gpt + ME173X_GPT_CNT(ch)));
-	dev_info(dev, "GPT IRQ_EN=0x%08x SPM PCM_CON1=0x%08x TIMER_VAL=0x%08x; inherited idle timers disarmed\n",
+	dev_info(dev, "owned GPT4 CTRL=0x%08x CNT=0x%08x; GPT6 CTRL=0x%08x CNT=0x%08x; IRQ_EN=0x%08x; SPM PCM_CON1=0x%08x TIMER_VAL=0x%08x\n",
+		 readl(d->gpt + ME173X_GPT_CTRL(4)),
+		 readl(d->gpt + ME173X_GPT_CNT(4)),
+		 readl(d->gpt + ME173X_GPT_CTRL(6)),
+		 readl(d->gpt + ME173X_GPT_CNT(6)),
 		 readl(d->gpt + ME173X_GPT_IRQ_EN),
 		 readl(d->spm + ME173X_SPM_PCM_CON1),
 		 readl(d->spm + ME173X_SPM_PCM_TIMER_VAL));
@@ -144,5 +156,5 @@ static struct platform_driver me173x_dormant_driver = {
 };
 builtin_platform_driver(me173x_dormant_driver);
 
-MODULE_DESCRIPTION("ME173X inherited GPT/SPM idle-state ownership");
+MODULE_DESCRIPTION("ME173X one-time disarm of bootloader GPT/SPM timers");
 MODULE_LICENSE("GPL");

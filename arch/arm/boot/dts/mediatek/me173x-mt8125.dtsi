@@ -153,12 +153,12 @@
 		ranges;
 
 		/*
-		 * GPT1/GPT2 are owned by timer-mediatek (clockevent /
-		 * clocksource, as in stock); GPT3-GPT6 are reset and
-		 * stopped by me173x-dormant at boot (stock does the
-		 * same __gpt_reset before assigning dormant roles).
-		 * The arch timer/counter remain the active tick and
-		 * sched_clock sources by rating.
+		 * Disabled: the GPT counters wrap at ~330 s uptime
+		 * (started by the bootloader) and the machine dies at
+		 * that moment in every boot even with the arch
+		 * sched_clock in use.  The arch timer covers
+		 * clockevent duty, the arch counter covers
+		 * clocksource/sched_clock, so GPT duty is unneeded.
 		 */
 		timer: timer@10008000 {
 			compatible = "mediatek,mt6577-timer";
@@ -166,6 +166,7 @@
 			interrupts = <GIC_SPI 113 IRQ_TYPE_LEVEL_LOW>;
 			clocks = <&system_clk>, <&rtc_clk>;
 			clock-names = "system-clk", "rtc-clk";
+			status = "disabled";
 		};
 
 		sysirq: interrupt-controller@10200100 {

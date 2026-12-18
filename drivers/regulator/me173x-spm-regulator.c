@@ -161,13 +161,29 @@ static irqreturn_t me173x_spm_irq_handler(int irq, void *dev_id)
 		 readl(reg->regs + ME173X_SPM_CPU_WAKEUP_EVENT),
 		 readl(reg->regs + ME173X_SPM_PCM_FSM_STA));
 
+	/* Full stock spm_clean_after_wakeup() sequence (sync
+	 * writes), not just the timer bits: the earlier subset
+	 * left the cluster gated at the 330 s fire.
+	 */
+#define SPM_HANDLER_SYNC_WRITEL(v, r) do { writel(v, reg->regs + (r)); readl(reg->regs + (r)); } while (0)
+	SPM_HANDLER_SYNC_WRITEL(readl(reg->regs + ME173X_SPM_POWER_ON_VAL1) &
+				~1U, ME173X_SPM_POWER_ON_VAL1);
+	SPM_HANDLER_SYNC_WRITEL(readl(reg->regs + ME173X_SPM_CLK_CON) &
+				~(BIT(0) | BIT(1) | BIT(3)),
+				ME173X_SPM_CLK_CON);
+	SPM_HANDLER_SYNC_WRITEL(0, ME173X_SPM_PCM_PWR_IO_EN);
+	SPM_HANDLER_SYNC_WRITEL(readl(reg->regs + ME173X_SPM_CLK_CON) &
+				~BIT(5), ME173X_SPM_CLK_CON);
 	con1 = readl(reg->regs + ME173X_SPM_PCM_CON1);
-	writel(key | (con1 & ~BIT(5)), reg->regs + ME173X_SPM_PCM_CON1);
-	readl(reg->regs + ME173X_SPM_PCM_CON1);
-	writel(0, reg->regs + ME173X_SPM_CPU_WAKEUP_EVENT);
-	writel(0xffffffffU, reg->regs + ME173X_SPM_WAKEUP_EVENT_MASK);
-	writel(0x0008, reg->regs + ME173X_SPM_SLEEP_ISR_MASK);
-	writel(0x0018, reg->regs + ME173X_SPM_SLEEP_ISR_STATUS);
+	SPM_HANDLER_SYNC_WRITEL(key | (con1 & ~BIT(5)), ME173X_SPM_PCM_CON1);
+	SPM_HANDLER_SYNC_WRITEL(0, ME173X_SPM_CPU_WAKEUP_EVENT);
+	/* Stock writes all-masked here and re-unmasks per entry;
+	 * we have no entry hook, so keep WAKE_SRC_KP unmasked.
+	 */
+	SPM_HANDLER_SYNC_WRITEL(~(1U << 2), ME173X_SPM_WAKEUP_EVENT_MASK);
+	SPM_HANDLER_SYNC_WRITEL(0x0008, ME173X_SPM_SLEEP_ISR_MASK);
+	SPM_HANDLER_SYNC_WRITEL(0x0018, ME173X_SPM_SLEEP_ISR_STATUS);
+#undef SPM_HANDLER_SYNC_WRITEL
 
 	return IRQ_HANDLED;
 }
@@ -323,9 +339,22 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 			if (ret)
 				dev_warn(dev, "SPM IRQ %d request failed: %d\n",
 					 irq, ret);
-			else
+			else {
+				/* Wake source like stock
+				 * mt_irq_unmask_for_sleep: SPI112 must
+				 * be able to wake the CPU/cluster.
+				 * Also leave WAKE_SRC_KP unmasked in
+				 * the SPM wakeup mask so the keypad can
+				 * wake the cluster (stock unmasks the
+				 * selected sources per entry).
+				 */
+				enable_irq_wake(irq);
+				writel(~(1U << 2),
+				       reg->regs + ME173X_SPM_WAKEUP_EVENT_MASK);
+				readl(reg->regs + ME173X_SPM_WAKEUP_EVENT_MASK);
 				dev_info(dev, "SPM IRQ %d registered (cooperative timer cleanup)\n",
 					 irq);
+			}
 		}
 	}
 

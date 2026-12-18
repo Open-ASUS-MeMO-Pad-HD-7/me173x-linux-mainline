@@ -70,16 +70,30 @@ static int me173x_dormant_probe(struct platform_device *pdev)
 			 readl(d->gpt + ME173X_GPT_CNT(ch)),
 			 readl(d->gpt + ME173X_GPT_CMP(ch)));
 
-	/* Stop all six GPT channels once; don't reset counters in a
-	 * periodic worker and don't touch the ARM architected timer.
+	/* Mirror the stock __gpt_reset() for every channel, in
+	 * order: stop, mask+ack its IRQ, CLK=0, clear counter while
+	 * stopped, CMP=0 (and CMPH=0 for the 64-bit GPT6).  The
+	 * previous one-shot version wrote CLEAR to still-running
+	 * counters (counter jumps to 0 under a pending compare),
+	 * which glitched the SPM timer and hung the boot.  Channels
+	 * stay stopped afterwards: the arch timer does all Linux
+	 * clockevent/clocksource/sched_clock duty, as in stock
+	 * after GPT1 is freed for dormant use.
 	 */
 	for (ch = 1; ch <= ME173X_GPT_CHANNELS; ch++) {
-		writel(ME173X_GPT_CTRL_CLEAR,
-		       d->gpt + ME173X_GPT_CTRL(ch));
+		u32 irq_en = readl(d->gpt + ME173X_GPT_IRQ_EN);
+
+		writel(0, d->gpt + ME173X_GPT_CTRL(ch));
+		writel(irq_en & ~(1U << (ch - 1)),
+		       d->gpt + ME173X_GPT_IRQ_EN);
+		writel(1U << (ch - 1), d->gpt + ME173X_GPT_IRQ_ACK);
+		writel(0, d->gpt + ME173X_GPT_CLK(ch));
+		writel(ME173X_GPT_CTRL_CLEAR, d->gpt + ME173X_GPT_CTRL(ch));
 		readl(d->gpt + ME173X_GPT_CTRL(ch));
+		writel(0, d->gpt + ME173X_GPT_CMP(ch));
+		if (ch == 6)
+			writel(0, d->gpt + ME173X_GPT_CTRL(ch) + 0x1c);
 	}
-	writel(0, d->gpt + ME173X_GPT_IRQ_EN);
-	writel(0x3f, d->gpt + ME173X_GPT_IRQ_ACK);
 	readl(d->gpt + ME173X_GPT_IRQ_EN);
 
 	/* The 0xffffffff PCM timer value is only the vendor's disabled

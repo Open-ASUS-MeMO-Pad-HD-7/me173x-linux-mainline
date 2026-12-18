@@ -183,6 +183,25 @@ static irqreturn_t me173x_spm_irq_handler(int irq, void *dev_id)
 	SPM_HANDLER_SYNC_WRITEL(~(1U << 2), ME173X_SPM_WAKEUP_EVENT_MASK);
 	SPM_HANDLER_SYNC_WRITEL(0x0008, ME173X_SPM_SLEEP_ISR_MASK);
 	SPM_HANDLER_SYNC_WRITEL(0x0018, ME173X_SPM_SLEEP_ISR_STATUS);
+	/* Reactive re-arm, mirroring stock per-entry programming:
+	 * give the SPM FSM a sane future deadline (TIMER_OUT at
+	 * the fire + 60 s of 13 MHz ticks) with TIMER_EN set, so
+	 * the next idle entry does not gate the cluster on a
+	 * stale/wrapped compare.  Stock does this before WFI via
+	 * spm_set_wakeup_event on every entry; we have no entry
+	 * hook, so re-arm on the wake event itself.
+	 */
+	{
+		u32 out = readl(reg->regs + ME173X_SPM_PCM_TIMER_OUT);
+		u32 val = out + 60U * 13000000U;
+
+		SPM_HANDLER_SYNC_WRITEL(val, ME173X_SPM_PCM_TIMER_VAL);
+		con1 = readl(reg->regs + ME173X_SPM_PCM_CON1);
+		SPM_HANDLER_SYNC_WRITEL(key | con1 | BIT(5),
+					ME173X_SPM_PCM_CON1);
+		pr_warn_ratelimited("me173x-spm: timer re-armed OUT=0x%08x VAL=0x%08x\n",
+				    out, val);
+	}
 #undef SPM_HANDLER_SYNC_WRITEL
 
 	return IRQ_HANDLED;

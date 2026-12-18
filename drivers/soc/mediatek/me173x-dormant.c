@@ -22,15 +22,19 @@
  * Stock dormant reprograms TIMER_VAL on every idle entry
  * (spm_set_wakeup_event) so the compare is always the programmed
  * near-future deadline, never the wrap.  We have no idle-entry
- * hook, so reprogram periodically: every 30 s read the live
- * PCM_TIMER_OUT counter, set TIMER_VAL = out + 60 s of 13 MHz
- * ticks, and set CON1.TIMER_EN with the config key (exactly
- * stock spm_set_wakeup_event's register sequence).  The compare
- * then fires as a harmless wake event every ~60 s instead of
- * at the counter wrap.  GPT registers are never written (GPT6
- * stop hangs the boot; GPT4/GPT6 wraps are proven innocent).
- * GPT driver stays disabled in DT; arch timer/counter do all
- * Linux timekeeping.
+ * hook, so reprogram periodically.  cfe87a8d3 read PCM_TIMER_OUT
+ * for the estimate, but OUT is a wakeup snapshot (reads 0 while
+ * AP is awake) and the resulting absolute VAL=780M died at the
+ * wrap again (~330 s): equality was missed after the first
+ * pass.  Estimate the internal counter from boottime instead
+ * (13 MHz since PCM reset; origin error <15 s is absorbed by
+ * the 60 s ahead delta) and set TIMER_VAL = est + 60 s ticks,
+ * CON1.TIMER_EN with config key - exactly stock
+ * spm_set_wakeup_event's register sequence.  The compare then
+ * stays ~60 s ahead of the counter forever, wrap or not.
+ * GPT registers are never written (GPT6 stop hangs the boot;
+ * GPT4/GPT6 wraps are proven innocent).  GPT driver stays
+ * disabled in DT; arch timer/counter do all Linux timekeeping.
  */
 #include <linux/io.h>
 #include <linux/module.h>
@@ -38,6 +42,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
+#include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 
 #define ME173X_SPM_BASE		0x10006000
@@ -60,7 +65,13 @@ struct me173x_dormant {
 static void me173x_spm_program_timer(struct me173x_dormant *d)
 {
 	u32 out = readl(d->spm + ME173X_SPM_PCM_TIMER_OUT);
-	u32 val = out + ME173X_PCM_AHEAD_TICKS;
+	/* Estimate the free-running PCM timer counter (13 MHz
+	 * since PCM reset) from boottime; origin error is well
+	 * under the 60 s ahead delta.  TIMER_OUT is only a
+	 * wakeup snapshot (0 while awake), logged for reference.
+	 */
+	u32 est = (u32)((ktime_get_boottime_ns() / 1000ULL) * 13ULL);
+	u32 val = est + ME173X_PCM_AHEAD_TICKS;
 	u32 con1 = readl(d->spm + ME173X_SPM_PCM_CON1);
 
 	writel(val, d->spm + ME173X_SPM_PCM_TIMER_VAL);
@@ -68,8 +79,8 @@ static void me173x_spm_program_timer(struct me173x_dormant *d)
 	writel(ME173X_SPM_CON1_CFG_KEY | con1 | ME173X_SPM_CON1_TIMER_EN,
 	       d->spm + ME173X_SPM_PCM_CON1);
 	readl(d->spm + ME173X_SPM_PCM_CON1);
-	dev_info(d->dev, "PCM timer programmed: OUT=0x%08x VAL=0x%08x CON1=0x%08x\n",
-		 out, val, readl(d->spm + ME173X_SPM_PCM_CON1));
+	dev_info(d->dev, "PCM timer programmed: OUT=0x%08x EST=0x%08x VAL=0x%08x CON1=0x%08x\n",
+		 out, est, val, readl(d->spm + ME173X_SPM_PCM_CON1));
 }
 
 static void me173x_dormant_work(struct work_struct *work)

@@ -501,8 +501,6 @@ static struct cpuidle_driver me173x_cpu_routines_drv = {
 static int me173x_cpu_routines_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct cpuidle_device *device;
-	int cpu;
 	int ret;
 
 	dev_info(dev, "probing me173x CPU routines\n");
@@ -524,23 +522,13 @@ static int me173x_cpu_routines_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	me173x_routines->mci_snoop_saved = readl(me173x_routines->mci + 0x100);
 
-	ret = cpuidle_register_driver(&me173x_cpu_routines_drv);
+	ret = cpuidle_register(&me173x_cpu_routines_drv, NULL);
 	if (ret) {
-		dev_err(dev, "cpuidle_register_driver failed: %d\n", ret);
+		dev_err(dev, "cpuidle_register failed: %d\n", ret);
 		return ret;
 	}
-	for_each_online_cpu(cpu) {
-		device = per_cpu(cpuidle_devices, cpu);
-		device->enabled = true;
-		ret = cpuidle_register_device(device);
-		if (ret) {
-			dev_err(dev, "cpuidle_register_device cpu%d failed: %d\n",
-				cpu, ret);
-			cpuidle_unregister_driver(&me173x_cpu_routines_drv);
-			return ret;
-		}
-	}
-	dev_info(dev, "me173x CPU routines registered (stock SPM ritual)\n");
+	dev_info(dev, "me173x CPU routines registered (stock SPM ritual), %d CPUs\n",
+		 num_online_cpus());
 	return 0;
 }
 

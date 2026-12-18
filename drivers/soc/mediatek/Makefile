@@ -11,3 +11,4 @@ obj-$(CONFIG_MTK_SVS) += mtk-svs.o
 obj-$(CONFIG_MTK_SOCINFO) += mtk-socinfo.o
 obj-$(CONFIG_ME173X_PWRAP) += me173x-pwrap.o
 obj-$(CONFIG_ME173X_DORMANT) += me173x-dormant.o
+obj-$(CONFIG_ARCH_MEDIATEK) += me173x-cpu-routines.o

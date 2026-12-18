@@ -9,6 +9,7 @@
  * DVFS table (PTP level 0): DVS0=1200mV, DVS1=1150mV, DVS2=1050mV,
  * DVS3=950mV.
  */
+#include <linux/interrupt.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/driver.h>
 #include <linux/io.h>
@@ -27,6 +28,7 @@
 #define ME173X_SPM_PCM_PWR_IO_EN	0x358
 #define ME173X_SPM_CLK_CON		0x400
 #define ME173X_SPM_WAKEUP_EVENT_MASK	0x810
+#define ME173X_SPM_CPU_WAKEUP_EVENT	0x814
 #define ME173X_SPM_SLEEP_ISR_MASK	0x900
 #define ME173X_SPM_SLEEP_ISR_STATUS	0x904
 #define ME173X_SPM_PCM_TIMER_VAL	0x35c
@@ -135,6 +137,40 @@ static const struct regulator_desc me173x_spm_desc = {
 	.type = REGULATOR_VOLTAGE,
 	.owner = THIS_MODULE,
 };
+
+/*
+ * Cooperative SPM cleanup, mirroring stock: the stock IRQ handler
+ * (mt_spm.c) only clears ISR mask/status, and the real cleanup
+ * (spm_clean_after_wakeup in mt_spm_sleep.c) clears the PCM timer
+ * enable, CPU wakeup event and wakeup mask after every wake.
+ * Mainline has no dormant entry to program per-entry deadlines,
+ * so when the hardware timer fires (wrap of the free-running PCM
+ * counter, ~330 s after PCM reset) this handler runs the same
+ * cleanup instead of leaving the cluster gated forever.
+ */
+static irqreturn_t me173x_spm_irq_handler(int irq, void *dev_id)
+{
+	struct me173x_spm_reg *reg = dev_id;
+	u32 key = ME173X_SPM_PROJECT_CODE << 16;
+	u32 con1;
+
+	pr_warn_ratelimited("me173x-spm: wake IRQ ISR_STATUS=0x%08x TIMER_OUT=0x%08x EVENT_STA=0x%08x CPU_WAKE=0x%08x FSM=0x%08x\n",
+		 readl(reg->regs + ME173X_SPM_SLEEP_ISR_STATUS),
+		 readl(reg->regs + ME173X_SPM_PCM_TIMER_OUT),
+		 readl(reg->regs + ME173X_SPM_PCM_EVENT_REG_STA),
+		 readl(reg->regs + ME173X_SPM_CPU_WAKEUP_EVENT),
+		 readl(reg->regs + ME173X_SPM_PCM_FSM_STA));
+
+	con1 = readl(reg->regs + ME173X_SPM_PCM_CON1);
+	writel(key | (con1 & ~BIT(5)), reg->regs + ME173X_SPM_PCM_CON1);
+	readl(reg->regs + ME173X_SPM_PCM_CON1);
+	writel(0, reg->regs + ME173X_SPM_CPU_WAKEUP_EVENT);
+	writel(0xffffffffU, reg->regs + ME173X_SPM_WAKEUP_EVENT_MASK);
+	writel(0x0008, reg->regs + ME173X_SPM_SLEEP_ISR_MASK);
+	writel(0x0018, reg->regs + ME173X_SPM_SLEEP_ISR_STATUS);
+
+	return IRQ_HANDLED;
+}
 
 static int me173x_spm_reg_probe(struct platform_device *pdev)
 {
@@ -269,6 +305,28 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 			dev_info(dev, "GPT ch5 stopped\n");
 		}
 		dev_info(dev, "SPM sleep timer disarmed\n");
+	}
+
+	/* Stock-cooperative SPM IRQ: when the hardware PCM timer
+	 * fires, clean the timer event like stock does after wake
+	 * instead of leaving the cluster gated (see handler).
+	 */
+	{
+		int irq = platform_get_irq(pdev, 0);
+		int ret = 0;
+
+		if (irq > 0) {
+			ret = devm_request_irq(dev, irq,
+					       me173x_spm_irq_handler,
+					       IRQF_TRIGGER_LOW,
+					       "me173x-spm", reg);
+			if (ret)
+				dev_warn(dev, "SPM IRQ %d request failed: %d\n",
+					 irq, ret);
+			else
+				dev_info(dev, "SPM IRQ %d registered (cooperative timer cleanup)\n",
+					 irq);
+		}
 	}
 
 	pr_err("me173x-spm: dvfs_con raw=0x%x\n",

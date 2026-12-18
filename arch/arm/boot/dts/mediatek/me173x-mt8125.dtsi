@@ -73,6 +73,7 @@
 	vcore_reg: regulator-vcore {
 		compatible = "me173x,spm-regulator";
 		reg = <0x10006000 0x1000>;
+		interrupts = <GIC_SPI 112 IRQ_TYPE_LEVEL_LOW>;
 		regulator-name = "vcore";
 		regulator-min-microvolt = <950000>;
 		regulator-max-microvolt = <1200000>;

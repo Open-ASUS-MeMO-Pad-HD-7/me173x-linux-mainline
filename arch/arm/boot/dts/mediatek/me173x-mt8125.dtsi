@@ -17,7 +17,7 @@
 	cpus: cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
-		enable-method = "mediatek,mt6589-smp";
+		enable-method = "me173x,cpu-smp";
 
 		cpu@0 {
 			device_type = "cpu";

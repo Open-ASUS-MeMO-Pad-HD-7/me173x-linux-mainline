@@ -33,7 +33,51 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/threads.h>
 #include <asm/barrier.h>
+#include <asm/memory.h>
+#include <asm/smp.h>
+#include <asm/smp_plat.h>
+
+/* ---- Secondary CPU bring-up (stock MT6589-family register path) ----
+ * All 4 cores must come up: mainline platsmp has no mt8125 entry,
+ * so every boot so far ran on CPU0 only (CPU1-3: failed to boot
+ * -22).  SMP hooks are early initcall ops, not platform probe, so
+ * they live here as CPU_METHOD_OF_DECLARE in the same built-in
+ * routines file.  Register block/keys are the mt6589-family values
+ * used by stock/mainline platsmp for this silicon generation.
+ */
+#define ME173X_SMP_BASE		0x10002000
+#define ME173X_SMP_JUMP_REG	0x34
+static const u32 me173x_smp_keys[3] = { 0x534c4131, 0x4c415332, 0x41534c33 };
+static const u32 me173x_smp_regs[3] = { 0x38, 0x3c, 0x40 };
+static void __iomem *me173x_smp_base;
+
+static void __init me173x_smp_prepare_cpus(unsigned int max_cpus)
+{
+	me173x_smp_base = ioremap(ME173X_SMP_BASE, SZ_4K);
+	if (!me173x_smp_base)
+		return;
+	writel_relaxed(__pa_symbol(secondary_startup_arm),
+		       me173x_smp_base + ME173X_SMP_JUMP_REG);
+}
+
+static int me173x_smp_boot_secondary(unsigned int cpu,
+				     struct task_struct *idle)
+{
+	if (!me173x_smp_base || cpu < 1 || cpu > 3)
+		return -EINVAL;
+	writel_relaxed(me173x_smp_keys[cpu - 1],
+		       me173x_smp_base + me173x_smp_regs[cpu - 1]);
+	arch_send_wakeup_ipi_mask(cpumask_of(cpu));
+	return 0;
+}
+
+static const struct smp_operations me173x_smp_ops __initconst = {
+	.smp_prepare_cpus = me173x_smp_prepare_cpus,
+	.smp_boot_secondary = me173x_smp_boot_secondary,
+};
+CPU_METHOD_OF_DECLARE(me173x_cpu_smp, "me173x,cpu-smp", &me173x_smp_ops);
 
 #define SPM_BASE_OFF		0x10006000
 #define SPM_PCM_CON0		0x310
@@ -446,6 +490,7 @@ static int me173x_cpu_routines_probe(struct platform_device *pdev)
 	int cpu;
 	int ret;
 
+	dev_info(dev, "probing me173x CPU routines\n");
 	me173x_routines = devm_kzalloc(dev, sizeof(*me173x_routines), GFP_KERNEL);
 	if (!me173x_routines)
 		return -ENOMEM;
@@ -469,7 +514,7 @@ static int me173x_cpu_routines_probe(struct platform_device *pdev)
 		dev_err(dev, "cpuidle_register_driver failed: %d\n", ret);
 		return ret;
 	}
-	for_each_possible_cpu(cpu) {
+	for_each_online_cpu(cpu) {
 		device = per_cpu(cpuidle_devices, cpu);
 		device->enabled = true;
 		ret = cpuidle_register_device(device);
@@ -485,7 +530,7 @@ static int me173x_cpu_routines_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id me173x_cpu_routines_of_match[] = {
-	{ .compatible = "mediatek,me173x-cpu-routines" },
+	{ .compatible = "me173x,cpu-routines" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, me173x_cpu_routines_of_match);

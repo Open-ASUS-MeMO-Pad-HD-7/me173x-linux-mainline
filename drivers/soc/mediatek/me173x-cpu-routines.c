@@ -253,6 +253,8 @@ struct me173x_cpu_routines {
 	void __iomem *spm;
 	void __iomem *mci;
 	void __iomem *peri;
+	void __iomem *disp;
+	void __iomem *gpt;
 	u32 mci_snoop_saved;
 	u32 peri_dcm_saved;
 	spinlock_t ritual_lock;
@@ -425,6 +427,93 @@ static void me173x_wfi(void)
 	asm volatile("wfi" ::: "memory");
 }
 
+/* Stock DPIDLE preconditions (mt_idle.c dpidle_can_enter):
+ * clock manager forbids DPIDLE while any display/peripheral clock
+ * from dpidle_condition_mask is enabled.  In particular DISP0/DISP1
+ * are all blocked: entering DPIDLE with an active display stops
+ * DRAM/display service and corrupts the screen (white noise).
+ * The DISP CG status registers use 0 = clock ON (same convention as
+ * the stock clkmgr general_grp_get_state_op: ~reg & mask).
+ */
+static bool me173x_dpidle_conditions_ok(void)
+{
+	u32 reg;
+
+	/* DISP_CG_CON0 (physical 0x14000100): all 0x01ffffff clocks */
+	reg = readl(me173x_routines->disp + 0x100);
+	if (~reg & 0x01ffffffU)
+		return false;
+	/* DISP_CG_CON1 (physical 0x14000110): all 0x3ff clocks */
+	reg = readl(me173x_routines->disp + 0x110);
+	if (~reg & 0x000003ffU)
+		return false;
+	/* PERI_PDN0_STA / PERI_PDN1_STA (PERICFG+0x18/0x1c) */
+	reg = readl(me173x_routines->peri + 0x18);
+	if (~reg & 0xfdc40dc1U)
+		return false;
+	reg = readl(me173x_routines->peri + 0x1c);
+	if (~reg & 0x00000009U)
+		return false;
+	return true;
+}
+
+/* Physical (secure) ARM generic timer, the one mainline uses here
+ * (DT forces physical access): stock localtimer_get_counter()/
+ * localtimer_set_next_event() equivalents.
+ */
+static inline u32 me173x_cntp_tval(void)
+{
+	u32 v;
+
+	asm volatile("mrc p15, 0, %0, c14, c2, 0" : "=r"(v));
+	return v;
+}
+
+static inline void me173x_cntp_set_next(u32 evt)
+{
+	asm volatile("mcr p15, 0, %0, c14, c2, 0" : : "r"(evt));
+	asm volatile("mcr p15, 0, %0, c14, c2, 1" : : "r"(1U));
+	isb();
+}
+
+/* Stock dpidle_before_wfi()/after_wfi(): GPT4 is armed with the
+ * remaining local-timer ticks and becomes the SPM wake source
+ * (WAKE_SRC_GPT), then the local timer is re-armed on wake.
+ * GPT4 block at 0x10008040, SYS 13 MHz / 1, one-shot.
+ */
+#define ME173X_GPT4		0x40
+static void me173x_gpt4_arm(u32 ticks)
+{
+	u32 con;
+
+	writel(ticks, me173x_routines->gpt + ME173X_GPT4 + 0x0c);
+	con = readl(me173x_routines->gpt + ME173X_GPT4);
+	writel(con | 2U, me173x_routines->gpt + ME173X_GPT4);
+	while (readl(me173x_routines->gpt + ME173X_GPT4 + 0x08))
+		;
+	writel(con | 1U, me173x_routines->gpt + ME173X_GPT4);
+}
+
+static void me173x_gpt4_finish(void)
+{
+	u32 base = ME173X_GPT4;
+	u32 sta = readl(me173x_routines->gpt + 0x04);
+	u32 cnt, cmp;
+
+	if (sta & (1U << 3)) {
+		/* woken by WAKEUP_GPT: fire the local timer now */
+		writel(1U << 3, me173x_routines->gpt + 0x08);
+		me173x_cntp_set_next(1);
+		return;
+	}
+	cnt = readl(me173x_routines->gpt + base + 0x08);
+	cmp = readl(me173x_routines->gpt + base + 0x0c);
+	writel(readl(me173x_routines->gpt + base) & ~1U,
+	       me173x_routines->gpt + base);
+	writel(1U << 3, me173x_routines->gpt + 0x08);
+	me173x_cntp_set_next((s32)(cmp - cnt) > 0 ? cmp - cnt : 1U);
+}
+
 /* Stock DPIDLE is a system-wide state (mt_idle/mc-scheduler only
  * enters it when every CPU is idle).  Gate the ritual the same
  * way: only the last CPU to enter runs it; everyone else plain
@@ -440,9 +529,16 @@ static int me173x_enter_dpidle(struct cpuidle_device *dev,
 	u64 start = local_clock();
 	int ret;
 	int online = num_online_cpus();
+	u32 tval = me173x_cntp_tval();
 	int cnt = atomic_inc_return(&me173x_idle_count);
 
-	if (cnt < online || !spin_trylock(&me173x_routines->ritual_lock)) {
+	/* Stock dpidle_can_enter(): timer must be far enough (26000
+	 * ticks = 2 ms) and clocks must be idle (display off etc.).
+	 * Otherwise plain WFI, never touch SPM or display state.
+	 */
+	if (cnt < online || (s32)tval < 26000 ||
+	    !me173x_dpidle_conditions_ok() ||
+	    !spin_trylock(&me173x_routines->ritual_lock)) {
 		me173x_wfi();
 		atomic_dec(&me173x_idle_count);
 		dev->last_residency_ns = local_clock() - start;
@@ -466,7 +562,9 @@ static int me173x_enter_dpidle(struct cpuidle_device *dev,
 
 	me173x_disable_peri_dcm();
 	me173x_mci_snoop_sleep();
+	me173x_gpt4_arm(me173x_cntp_tval());
 	me173x_wfi();
+	me173x_gpt4_finish();
 	me173x_mci_snoop_restore();
 	me173x_restore_peri_dcm();
 
@@ -521,6 +619,18 @@ static int me173x_cpu_routines_probe(struct platform_device *pdev)
 	if (!me173x_routines->peri)
 		return -ENOMEM;
 	me173x_routines->mci_snoop_saved = readl(me173x_routines->mci + 0x100);
+	me173x_routines->disp = devm_ioremap(dev, 0x14000000, SZ_4K);
+	if (!me173x_routines->disp)
+		return -ENOMEM;
+	me173x_routines->gpt = devm_ioremap(dev, 0x10008000, SZ_4K);
+	if (!me173x_routines->gpt)
+		return -ENOMEM;
+	/* GPT4 one-shot, 13 MHz sys clock, IRQ bit enabled, stopped. */
+	writel(0, me173x_routines->gpt + ME173X_GPT4);
+	writel(0, me173x_routines->gpt + ME173X_GPT4 + 0x04);
+	writel(0, me173x_routines->gpt + ME173X_GPT4 + 0x0c);
+	writel(1U << 3, me173x_routines->gpt + 0x08);
+	writel(readl(me173x_routines->gpt) | (1U << 3), me173x_routines->gpt);
 
 	ret = cpuidle_register(&me173x_cpu_routines_drv, NULL);
 	if (ret) {

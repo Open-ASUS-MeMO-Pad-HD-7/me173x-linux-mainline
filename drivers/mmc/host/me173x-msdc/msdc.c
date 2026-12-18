@@ -102,6 +102,7 @@ static gpd_t msdc_gpd_pool[MSDC_MAX_NUM][MAX_GPD_POOL_SZ] __attribute__ ((aligne
 static bd_t  msdc_bd_pool[MSDC_MAX_NUM][MAX_BD_POOL_SZ] __attribute__ ((aligned(32)));
 static event_t msdc_int_event;
 static volatile u32 g_int_status[MSDC_MAX_NUM]; /* per-host IRQ latch (set by IRQ handler, read by waiter) */
+static DEFINE_SPINLOCK(g_int_lock); /* serialize IRQ latch vs poll loop on SMP */
 extern int me173x_msdc_sdio_irq; /* glue: virq of MSDC3 SDIO, -1 if unused */
 
 /* Temporary diagnostics for the confirmed MSDC3 pads only. */
@@ -912,17 +913,23 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
     u32 poll = 0;
     /* warning that interrupts are not enabled */
  //   WARN_ON((MSDC_READ32(MSDC_INTEN) & intrs) != intrs);
-    while (((sts = MSDC_READ32(MSDC_INT)) & intrs) == 0) {
-        if (host->id == 3)
-            me173x_sample_din(0);
-        /* the registered IRQ handler may have
-         * consumed and cleared the INT bits already; check its
-         * latched status too or completions get lost. */
-        if (g_int_status[host->id] & intrs) {
+    while (1) {
+        unsigned long flags;
+
+        spin_lock_irqsave(&g_int_lock, flags);
+        sts = MSDC_READ32(MSDC_INT) & intrs;
+        if (!sts && (g_int_status[host->id] & intrs)) {
+            /* the IRQ handler consumed and cleared INT first */
             sts = g_int_status[host->id] & intrs;
             g_int_status[host->id] &= ~intrs;
-            break;
         }
+        if (sts)
+            MSDC_WRITE32(MSDC_INT, sts);
+        spin_unlock_irqrestore(&g_int_lock, flags);
+        if (sts)
+            break;
+        if (host->id == 3)
+            me173x_sample_din(0);
         if ((poll & 0x3fff) == 0)
             cond_resched(); /* LK poll loop: yield on SMP */
         if (++poll > 1000000) {
@@ -947,16 +954,21 @@ void me173x_msdc_irq_handler(unsigned int irq)
 	struct mmc_host *host = mmc_get_host(hid); /* pick host by virq */
 	u32 base = host->base;
 	
+	unsigned long flags;
+
 	mt_irq_ack(irq);
 	intrs = MSDC_READ32(MSDC_INTEN);
 	msdc_intr_mask(host,intrs);
 	MSG(INT, "[me173x_msdc_irq_handler]irq %x enable:%x %x\n",irq,intrs,MSDC_READ32(MSDC_INT));
-	if((sts = MSDC_READ32(MSDC_INT))& intrs){	
+	spin_lock_irqsave(&g_int_lock, flags);
+	if((sts = MSDC_READ32(MSDC_INT))& intrs){
 		g_int_status[host->id] |= sts; /* accumulate: waiter may not have consumed previous bits yet */
 		MSG(INT, "[me173x_msdc_irq_handler]send event,%x\n",g_int_status[host->id]);
 		MSDC_WRITE32(MSDC_INT, sts);
-		event_signal(&msdc_int_event,0);
 	}
+	spin_unlock_irqrestore(&g_int_lock, flags);
+	if (sts & intrs)
+		event_signal(&msdc_int_event,0);
 	return;
 }
 

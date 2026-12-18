@@ -9,6 +9,7 @@
 #include <platform/mmc_test.h>
 #include <platform/mmc_hal.h>
 #include <mt_partition.h>
+#include <linux/sched.h>
 
 //#include "pmt.h"
 //#include "../kernel/drivers/mmc-host/emmc_device_list.h"
@@ -2263,6 +2264,12 @@ static int me173x_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *fun
     do {
         unsigned char tpl_code, tpl_link;
 
+        cond_resched();
+        if (ptr > 0x1000) { /* CIS lives in a small register window */
+            printf("CIS scan runaway at ptr 0x%x, stopping\n", ptr);
+            ret = -__LINE__;
+            break;
+        }
         ret = me173x_mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_code);
         if (ret)
             break;

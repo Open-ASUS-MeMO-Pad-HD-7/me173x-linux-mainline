@@ -486,6 +486,7 @@ static int me173x_enter_dpidle(struct cpuidle_device *dev,
 static struct cpuidle_driver me173x_cpu_routines_drv = {
 	.name = "mt8125-dpidle",
 	.owner = THIS_MODULE,
+	.state_count = 1,
 	.states[0] = {
 		.name = "DPIDLE-S",
 		.desc = "SPM DPIDLE standby (stock ritual)",

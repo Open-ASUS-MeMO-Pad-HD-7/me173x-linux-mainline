@@ -80,7 +80,7 @@ static int me173x_dormant_probe(struct platform_device *pdev)
 	 * clockevent/clocksource/sched_clock duty, as in stock
 	 * after GPT1 is freed for dormant use.
 	 */
-	for (ch = 1; ch <= ME173X_GPT_CHANNELS; ch++) {
+	for (ch = 3; ch <= ME173X_GPT_CHANNELS; ch++) {
 		u32 irq_en = readl(d->gpt + ME173X_GPT_IRQ_EN);
 
 		writel(0, d->gpt + ME173X_GPT_CTRL(ch));

@@ -26,7 +26,7 @@
  * for the estimate, but OUT is a wakeup snapshot (reads 0 while
  * AP is awake) and the resulting absolute VAL=780M died at the
  * wrap again (~330 s): equality was missed after the first
- * pass.  Estimate the internal counter from boottime instead
+ * pass.  Estimate the internal counter from sched_clock instead
  * (13 MHz since PCM reset; origin error <15 s is absorbed by
  * the 60 s ahead delta) and set TIMER_VAL = est + 60 s ticks,
  * CON1.TIMER_EN with config key - exactly stock
@@ -42,7 +42,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
-#include <linux/timekeeping.h>
+#include <linux/sched/clock.h>
 #include <linux/workqueue.h>
 
 #define ME173X_SPM_BASE		0x10006000
@@ -70,7 +70,7 @@ static void me173x_spm_program_timer(struct me173x_dormant *d)
 	 * under the 60 s ahead delta.  TIMER_OUT is only a
 	 * wakeup snapshot (0 while awake), logged for reference.
 	 */
-	u32 est = (u32)((ktime_get_boottime_ns() / 1000ULL) * 13ULL);
+	u32 est = (u32)((sched_clock() / 1000ULL) * 13ULL);
 	u32 val = est + ME173X_PCM_AHEAD_TICKS;
 	u32 con1 = readl(d->spm + ME173X_SPM_PCM_CON1);
 

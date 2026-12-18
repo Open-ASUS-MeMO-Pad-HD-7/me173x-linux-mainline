@@ -181,7 +181,12 @@ static irqreturn_t me173x_spm_irq_handler(int irq, void *dev_id)
 	 * we have no entry hook, so keep WAKE_SRC_KP unmasked.
 	 */
 	SPM_HANDLER_SYNC_WRITEL(~(1U << 2), ME173X_SPM_WAKEUP_EVENT_MASK);
-	SPM_HANDLER_SYNC_WRITEL(0x0008, ME173X_SPM_SLEEP_ISR_MASK);
+	/* Stock clean writes 0x0008 and per-entry programming
+	 * writes 0 again before sleep; we have no entry hook, so
+	 * keep all SPM ISR bits unmasked or the timer event never
+	 * reaches the handler (21f88baec: handler never ran).
+	 */
+	SPM_HANDLER_SYNC_WRITEL(0, ME173X_SPM_SLEEP_ISR_MASK);
 	SPM_HANDLER_SYNC_WRITEL(0x0018, ME173X_SPM_SLEEP_ISR_STATUS);
 	/* Reactive re-arm, mirroring stock per-entry programming:
 	 * give the SPM FSM a sane future deadline (TIMER_OUT at
@@ -279,7 +284,14 @@ static int me173x_spm_reg_probe(struct platform_device *pdev)
 		SPM_SYNC_WRITEL(0x0008, ME173X_SPM_SLEEP_ISR_MASK);
 		SPM_SYNC_WRITEL(0x0018, ME173X_SPM_SLEEP_ISR_STATUS);
 #undef SPM_SYNC_WRITEL
-		dev_info(dev, "SPM PCM reset to vendor init state\n");
+		/* Stock per-entry wakeup programming unmasks all SPM
+		 * ISR bits (SLEEP_ISR_MASK=0) before WFI; without an
+		 * entry hook, keep them unmasked from probe on so the
+		 * timer event actually reaches our handler.
+		 */
+		writel(0, reg->regs + ME173X_SPM_SLEEP_ISR_MASK);
+		readl(reg->regs + ME173X_SPM_SLEEP_ISR_MASK);
+		dev_info(dev, "SPM PCM reset to vendor init state; ISR unmasked for handler\n");
 
 		/*
 		 * GPT dump + IRQ mask: the 32-bit GPT counters wrap at

@@ -705,6 +705,19 @@ static int me173x_modem_work(void *data)
 	if (kthread_should_stop())
 		goto out;
 
+	{
+		static const u8 gen_hcr_read[] = {
+			0x01, 0x08, 0x10, 0x00,
+			0x02, 0x01, 0x00, 0x01,
+			0x08, 0x00, 0x00, 0x80,
+			0x00, 0x00, 0x00, 0x00,
+			0xff, 0xff, 0xff, 0xff,
+		};
+
+		me173x_stp_exchange(dev, "gen_hcr", gen_hcr_read,
+				   sizeof(gen_hcr_read));
+	}
+
 	me173x_stp_exchange(dev, "patch_addr", patch_addr_cmd,
 			   sizeof(patch_addr_cmd));
 

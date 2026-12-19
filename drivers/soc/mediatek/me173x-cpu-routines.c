@@ -26,6 +26,7 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -287,6 +288,7 @@ static struct me173x_cpu_routines *me173x_routines;
 static bool me173x_gpt4_woke;
 static DEFINE_PER_CPU(call_single_data_t, me173x_kick_csd);
 static atomic_t me173x_wrap_kicks = ATOMIC_INIT(0);
+static unsigned long me173x_gpt3_check_jiffies;
 
 static inline u32 spm_read(u32 off)
 {
@@ -512,17 +514,20 @@ static inline u64 me173x_cntpct(void)
 
 static void me173x_dbg_workfn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(me173x_dbg_work, me173x_dbg_workfn);
+static void me173x_gpt3_keepalive(void);
 
 static void me173x_dbg_workfn(struct work_struct *work)
 {
 	u64 pct = me173x_cntpct();
 	void __iomem *g = me173x_routines->gpt;
 
-	pr_info("me173x-dbg: CNTPCT=%08x.%08x GPT6 cnt=%08x cnth=%08x gpt3con=%08x gpt3cnt=%08x gpt4cnt=%08x\n",
+	me173x_gpt3_keepalive();
+	pr_info("me173x-dbg: CNTPCT=%08x.%08x GPT6 cnt=%08x cnth=%08x gpt3con=%08x gpt3cnt=%08x gpt4cnt=%08x gptirqen=%02x gptirqsta=%02x\n",
 		(u32)(pct >> 32), (u32)pct,
 		readl(g + 0x68), readl(g + 0x78),
 		readl(g + 0x30), readl(g + 0x38),
-		readl(g + 0x48));
+		readl(g + 0x48),
+		readl(g + ME173X_GPT_IRQ_EN), readl(g + ME173X_GPT_IRQ_STA));
 	schedule_delayed_work(&me173x_dbg_work, msecs_to_jiffies(1000));
 }
 
@@ -578,6 +583,9 @@ static void me173x_arch_timer_repair(void *info)
 	/* Target is in the past: force an immediate timer event so the
 	 * clockevents core reprograms from a clean post-wrap counter.
 	 */
+	pr_info("me173x-cpu-routines: cpu%d timer stuck: CTL=0x%08x CVAL=%08x.%08x GPT6=%08x.%08x -> kick\n",
+		smp_processor_id(), ctl, cval_hi, cval_lo,
+		(u32)(now >> 32), (u32)now);
 	me173x_cntp_set_next(1);
 	atomic_inc(&me173x_wrap_kicks);
 }
@@ -597,7 +605,8 @@ static u32 me173x_gpt3_next_delta(void)
 
 static void me173x_gpt3_arm_next(void)
 {
-	void __iomem *g = me173x_routines->gpt + ME173X_GPT3;
+	void __iomem *base = me173x_routines->gpt;
+	void __iomem *g = base + ME173X_GPT3;
 	u32 delta = me173x_gpt3_next_delta();
 
 	writel(0, g + ME173X_GPT_CON);
@@ -605,7 +614,35 @@ static void me173x_gpt3_arm_next(void)
 	while (readl(g + ME173X_GPT_CNT))
 		;
 	writel(delta, g + ME173X_GPT_CMP);
+	writel(readl(base + ME173X_GPT_IRQ_EN) | (1U << 2),
+	       base + ME173X_GPT_IRQ_EN);
 	writel(1U, g + ME173X_GPT_CON);	/* one-shot, enable */
+}
+
+static void me173x_gpt3_keepalive(void)
+{
+	void __iomem *base = me173x_routines->gpt;
+	u32 en;
+
+	if (!time_after_eq(jiffies, me173x_gpt3_check_jiffies + HZ))
+		return;
+	me173x_gpt3_check_jiffies = jiffies;
+
+	en = readl(base + ME173X_GPT_IRQ_EN);
+	if (!(en & (1U << 2))) {
+		pr_warn("me173x-cpu-routines: GPT3 IRQ was masked (IRQEN=0x%02x), restoring\n",
+			en);
+		writel(en | (1U << 2), base + ME173X_GPT_IRQ_EN);
+		/* If someone masked GPT IRQs before the compare fired,
+		 * the one-shot stopped without raising status.  Re-arm
+		 * it for the next rollover.
+		 */
+		if (!(readl(base + ME173X_GPT3 + ME173X_GPT_CON) & 1U) &&
+		    !(readl(base + ME173X_GPT_IRQ_STA) & (1U << 2))) {
+			pr_warn("me173x-cpu-routines: GPT3 stopped without IRQ, re-arming\n");
+			me173x_gpt3_arm_next();
+		}
+	}
 }
 
 static irqreturn_t me173x_gpt_irq(int irq, void *dev_id)
@@ -629,6 +666,7 @@ static irqreturn_t me173x_gpt_irq(int irq, void *dev_id)
 	writel(ack, gpt + ME173X_GPT_IRQ_ACK);
 
 	if (wrap) {
+		pr_info("me173x-cpu-routines: GPT3 timer wrap guard fired, repairing timers\n");
 		me173x_arch_timer_repair(NULL);
 		for_each_online_cpu(cpu) {
 			call_single_data_t *csd;
@@ -641,7 +679,7 @@ static irqreturn_t me173x_gpt_irq(int irq, void *dev_id)
 			smp_call_function_single_async(cpu, csd);
 		}
 		me173x_gpt3_arm_next();
-		pr_info("me173x-cpu-routines: GPT3 timer wrap guard fired (kicks=%d)\n",
+		pr_info("me173x-cpu-routines: GPT3 guard re-armed, kicks=%d\n",
 			atomic_read(&me173x_wrap_kicks));
 	}
 	return IRQ_HANDLED;
@@ -706,7 +744,10 @@ static int me173x_enter_dpidle(struct cpuidle_device *dev,
 	int ret;
 	int online = num_online_cpus();
 	u32 tval = me173x_cntp_tval();
-	int cnt = atomic_inc_return(&me173x_idle_count);
+	int cnt;
+
+	me173x_gpt3_keepalive();
+	cnt = atomic_inc_return(&me173x_idle_count);
 
 	/* Stock dpidle_can_enter(): timer must be far enough (26000
 	 * ticks = 2 ms) and clocks must be idle (display off etc.).
@@ -827,6 +868,7 @@ static int me173x_cpu_routines_probe(struct platform_device *pdev)
 		return ret;
 	}
 	me173x_gpt3_arm_next();
+	me173x_gpt3_check_jiffies = jiffies;
 	schedule_delayed_work(&me173x_dbg_work, msecs_to_jiffies(1000));
 
 	ret = cpuidle_register(&me173x_cpu_routines_drv, NULL);

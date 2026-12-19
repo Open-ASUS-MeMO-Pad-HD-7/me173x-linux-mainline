@@ -60,6 +60,7 @@
 #define BQ_CON0_STAT_MASK	0x30
 #define BQ_CON0_STAT_SHIFT	4
 #define BQ_CON0_FAULT_MASK	0x07
+#define BQ_CON1_PROFILE		0xC8	/* 1.5 A input limit, TE on, CE=HZ=0 */
 #define BQ_CON1_CE		BIT(2)
 #define BQ_CON1_HZ		BIT(1)
 #define BQ_CON5_LOW_CHG		BIT(5)
@@ -113,7 +114,7 @@
 #define PERI_I2C4_GATE	BIT(30)
 
 #define ME173X_SHUNT_MILLIOHM	68
-#define ME173X_DEFAULT_CHARGE_MA 850
+#define BQ_CON4_FAST_CHARGE	0x43	/* UEFI/Android profile: 1.35 A */
 #define ME173X_SERVICE_MS	1000
 
 struct me173x_battery {
@@ -135,8 +136,8 @@ struct me173x_battery {
 	int percent;
 	int status;
 	u8 bq_con0, bq_con1, bq_con4, bq_con5;
-	u8 charge_current_reg;	/* CON4 value for the target current */
 	int input_limit_ma;
+	u8 last_log_con1, last_log_con4, last_log_con5;
 	u32 last_log_mv;
 	int last_log_percent;
 	int last_log_status;
@@ -392,30 +393,6 @@ static int me173x_bq_charge_current_ma(u8 con4)
 	return ma;
 }
 
-static u8 me173x_bq_con4_for_current(int ma)
-{
-	u8 con4 = 0;
-	int rem = ma - 550;
-
-	if (rem < 0)
-		rem = 0;
-	if (rem >= 800) {
-		con4 |= BIT(6);
-		rem -= 800;
-	}
-	if (rem >= 400) {
-		con4 |= BIT(5);
-		rem -= 400;
-	}
-	if (rem >= 200) {
-		con4 |= BIT(4);
-		rem -= 200;
-	}
-	if (rem >= 100)
-		con4 |= BIT(3);
-	return con4;
-}
-
 static int me173x_bq_input_limit_ma(u8 con1)
 {
 	static const int limits[] = { 100, 500, 900, 1500 };
@@ -565,16 +542,16 @@ static int me173x_spm_pin_low(struct me173x_battery *bat)
 
 static int me173x_bq_configure(struct me173x_battery *bat)
 {
-	/* Android-proven profile; the safety register goes first.
+	/* Same register profile as UEFI Me173xBatteryDxe/Android:
 	 * CON1 = 0xC8: 1.5 A input limit, charge enabled.
-	 * CON4: fast-charge target from DT (default 850 mA).
+	 * CON4 = 0x43: fast charge 1.35 A.
 	 */
 	if (me173x_bq_write(bat, BQ_CON6, 0xA8) ||
 	    me173x_bq_write(bat, BQ_CON0, 0x80) ||
-	    me173x_bq_write(bat, BQ_CON1, 0xC8) ||
+	    me173x_bq_write(bat, BQ_CON1, BQ_CON1_PROFILE) ||
 	    me173x_bq_write(bat, BQ_CON2, 0xAA) ||
 	    me173x_bq_write(bat, BQ_CON5, 0x04) ||
-	    me173x_bq_write(bat, BQ_CON4, bat->charge_current_reg))
+	    me173x_bq_write(bat, BQ_CON4, BQ_CON4_FAST_CHARGE))
 		return -EIO;
 	return 0;
 }
@@ -583,7 +560,7 @@ static void me173x_battery_service(struct me173x_battery *bat)
 {
 	u16 chr_con0;
 	u32 isense_mv = 0, bat_sense_mv = 0, vbatt_mv = 0;
-	u8 con0 = 0, con1 = 0, con5 = 0;
+	u8 con0 = 0, con1 = 0, con4 = 0, con5 = 0;
 	int ret;
 
 	ret = me173x_pmic_read(bat, PMIC_CHR_CON0, &chr_con0);
@@ -633,14 +610,19 @@ static void me173x_battery_service(struct me173x_battery *bat)
 		if (!me173x_bq_configure(bat))
 			bat->bq_configured = true;
 	} else {
-		/* Kick the charger watchdog, keep charging enabled and
-		 * clear the low-current mode the chip re-enters itself.
+		/* Kick the charger watchdog, keep the UEFI/Android profile
+		 * and clear the low-current mode the chip re-enters itself.
+		 * The BQ24156 may autonomously drop IINLIM to 500 mA or the
+		 * charge current to 550 mA even on a capable charger, so put
+		 * both back whenever it changes them.
 		 */
 		me173x_bq_write(bat, BQ_CON0, 0x80);
 		if (!me173x_bq_read(bat, BQ_CON1, &con1) &&
-		    (con1 & (BQ_CON1_CE | BQ_CON1_HZ)))
-			me173x_bq_write(bat, BQ_CON1,
-					con1 & ~(BQ_CON1_CE | BQ_CON1_HZ));
+		    con1 != BQ_CON1_PROFILE)
+			me173x_bq_write(bat, BQ_CON1, BQ_CON1_PROFILE);
+		if (!me173x_bq_read(bat, BQ_CON4, &con4) &&
+		    con4 != BQ_CON4_FAST_CHARGE)
+			me173x_bq_write(bat, BQ_CON4, BQ_CON4_FAST_CHARGE);
 		if (!me173x_bq_read(bat, BQ_CON5, &con5) &&
 		    (con5 & BQ_CON5_LOW_CHG))
 			me173x_bq_write(bat, BQ_CON5, con5 & ~BQ_CON5_LOW_CHG);
@@ -710,15 +692,22 @@ static void me173x_battery_service(struct me173x_battery *bat)
 	/* Bring-up visibility: log whenever the picture changes. */
 	if (bat->voltage_mv != bat->last_log_mv ||
 	    bat->percent != bat->last_log_percent ||
-	    bat->status != bat->last_log_status) {
+	    bat->status != bat->last_log_status ||
+	    bat->bq_con1 != bat->last_log_con1 ||
+	    bat->bq_con4 != bat->last_log_con4 ||
+	    bat->bq_con5 != bat->last_log_con5) {
 		bat->last_log_mv = bat->voltage_mv;
 		bat->last_log_percent = bat->percent;
 		bat->last_log_status = bat->status;
+		bat->last_log_con1 = bat->bq_con1;
+		bat->last_log_con4 = bat->bq_con4;
+		bat->last_log_con5 = bat->bq_con5;
 		dev_info(bat->dev,
-			 "VBAT=%u mV pct=%d I=%d mA status=%d charger=%d input=%d mA CON0=0x%02x\n",
+			 "VBAT=%u mV pct=%d I=%d mA status=%d charger=%d input=%d mA CON0=0x%02x CON1=0x%02x CON4=0x%02x CON5=0x%02x\n",
 			 bat->voltage_mv, bat->percent, bat->charge_current_ma,
 			 bat->status, bat->charger_present,
-			 bat->input_limit_ma, bat->bq_con0);
+			 bat->input_limit_ma, bat->bq_con0,
+			 bat->bq_con1, bat->bq_con4, bat->bq_con5);
 	}
 }
 
@@ -917,7 +906,7 @@ static int me173x_battery_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct power_supply_config psy_cfg = { };
 	struct me173x_battery *bat;
-	int charge_ma, ret;
+	int ret;
 
 	bat = devm_kzalloc(dev, sizeof(*bat), GFP_KERNEL);
 	if (!bat)
@@ -927,11 +916,6 @@ static int me173x_battery_probe(struct platform_device *pdev)
 	mutex_init(&bat->lock);
 	INIT_DELAYED_WORK(&bat->work, me173x_battery_work);
 
-	if (of_property_read_u32(dev->of_node, "charge-current-ma",
-				 &charge_ma))
-		charge_ma = ME173X_DEFAULT_CHARGE_MA;
-	bat->charge_current_reg =
-		me173x_bq_con4_for_current(charge_ma);
 	bat->input_limit_ma = 1500;
 
 	bat->i2c_base = devm_platform_ioremap_resource(pdev, 0);
@@ -1012,7 +996,7 @@ static int me173x_battery_probe(struct platform_device *pdev)
 		dev_warn(dev, "I2C4 configure failed %d (will retry)\n", ret);
 
 	dev_info(dev, "BQ24156 charger ready, target %d mA\n",
-		 me173x_bq_charge_current_ma(bat->charge_current_reg));
+		 me173x_bq_charge_current_ma(BQ_CON4_FAST_CHARGE));
 	return 0;
 }
 

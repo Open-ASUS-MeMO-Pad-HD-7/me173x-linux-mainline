@@ -14,6 +14,13 @@
  * provided by the built-in me173x-msdc glue driver, which owns
  * the MSDC3 host and card enumeration.
  *
+ * ME173X note: the MT6628 reports a single SDIO function in its
+ * CMD5 OCR response, so the WMT/STP HIF is not reachable over SDIO
+ * here.  The stock firmware runs STP over UART2 (ttyMT2 at 4 Mbaud,
+ * mtk_stp_uart.ko + mtk_stp_wmt.ko) and uses SDIO function 1 only
+ * for Wi-Fi.  This module currently drives the SDIO function 1
+ * side; the UART/BGF side is a separate bring-up.
+ *
  * Phase 2 bring-up (this revision): wait for the card, enable
  * function 1, dump the function registers and the STP HIF
  * registers, and verify the firmware patch loads through the
@@ -565,7 +572,14 @@ static int me173x_enable_func1_raw(struct device *dev)
 			return ret;
 	}
 
-	for (tries = 0; tries < 200; tries++) {
+	{
+		u8 ioe2 = 0;
+
+		me173x_sdio_readb(0, 0x02, &ioe2);
+		dev_info(dev, "raw func%u enable: IOEx readback=0x%02x\n",
+			 ME173X_SDIO_FN, ioe2);
+	}
+	for (tries = 0; tries < 20; tries++) {
 		ret = me173x_sdio_readb(0, 0x03, &ior);
 		if (tries == 0)
 			dev_info(dev, "raw func%u enable: IORx first read=0x%02x ret=%d\n",

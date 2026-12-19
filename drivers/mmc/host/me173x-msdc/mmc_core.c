@@ -3960,30 +3960,40 @@ int mmc_init_sdio_card(struct mmc_host *host, struct mmc_card *card, u32 ocr)
         goto out;        
     }
 
-    /* switch to high speed mode */
-    err = me173x_mmc_sdio_enable_hs(card);
-    if (err != MMC_ERR_NONE) {
-        printf("[SD%d] Fail in enable SDIO HS\n", id);
-        goto out;        
+    /* MSDC3 (MT6628 combo): keep the 260 kHz / 1-bit probe settings.
+     * Raising the clock to cis.max_dtr (45 MHz) and switching to a
+     * 4-bit bus works in the stock LK flow, but on this host the
+     * CMD52 responses then stop arriving and function-CIS reads
+     * spin in the interrupt poll loop.  CMD52/CMD53 at the probe
+     * clock are verified working, so stay there for now. */
+    if (id != 3) {
+        /* switch to high speed mode */
+        err = me173x_mmc_sdio_enable_hs(card);
+        if (err != MMC_ERR_NONE) {
+            printf("[SD%d] Fail in enable SDIO HS\n", id);
+            goto out;        
+        }
+
+    	/*
+    	 * Change to the card's maximum speed.
+    	 */
+    	if (mmc_card_highspeed(card)) {
+    		/*
+    		 * The SDIO specification doesn't mention how
+    		 * the CIS transfer speed register relates to
+    		 * high-speed, but it seems that 50 MHz is
+    		 * mandatory.
+    		 */
+    		me173x_mmc_set_clock(host, mmc_card_ddr(card), 50000000);
+    	} else {
+    		me173x_mmc_set_clock(host, mmc_card_ddr(card), card->cis.max_dtr);
+    	}
+
+        /* switch to wider bus (if supported) */
+        err = me173x_mmc_sdio_enable_wide(card);
+        if (err != MMC_ERR_NONE)
+            goto out;
     }
-
-	/*
-	 * Change to the card's maximum speed.
-	 */
-	if (mmc_card_highspeed(card)) {
-		/*
-		 * The SDIO specification doesn't mention how
-		 * the CIS transfer speed register relates to
-		 * high-speed, but it seems that 50 MHz is
-		 * mandatory.
-		 */
-		me173x_mmc_set_clock(host, mmc_card_ddr(card), 50000000);
-	} else {
-		me173x_mmc_set_clock(host, mmc_card_ddr(card), card->cis.max_dtr);
-	}
-
-    /* switch to wider bus (if supported) */
-    err = me173x_mmc_sdio_enable_wide(card);
 
     /* initialize (but don't add) all present function */
     for (i = 0;i < (int)card->sdio_funcs;i++) {

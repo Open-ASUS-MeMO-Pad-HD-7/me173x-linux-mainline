@@ -2232,7 +2232,7 @@ static int me173x_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *fun
 {
     int ret;
     struct sdio_func_tuple *this, **prev;
-    unsigned i, ptr = 0;
+    unsigned i, ptr = 0, start = 0;
 
     /*
     * Note that this works for the common CIS (function number 0) as
@@ -2254,6 +2254,8 @@ static int me173x_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *fun
         ptr |= x << (i * 8);
     }
 
+    start = ptr;
+
     if (func)
         prev = &func->tuples;
     else
@@ -2265,8 +2267,8 @@ static int me173x_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *fun
         unsigned char tpl_code, tpl_link;
 
         cond_resched();
-        if (ptr > 0x1000) { /* CIS lives in a small register window */
-            printf("CIS scan runaway at ptr 0x%x, stopping\n", ptr);
+        if (ptr > start + 0x1000) { /* CIS lives in a small window after its base */
+            printf("CIS scan runaway at ptr 0x%x (base 0x%x), stopping\n", ptr, start);
             ret = -__LINE__;
             break;
         }

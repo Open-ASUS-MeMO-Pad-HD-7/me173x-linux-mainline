@@ -1975,9 +1975,12 @@ int msdc_pio_read_word(struct mmc_host *host, u32 *ptr, u32 size)
                     *ptr++ = MSDC_FIFO_READ32();
                     size -= 4;
                 } else {
+                    unsigned int tail = size;
+
                     u8ptr = (u8*)ptr;
-					while(size --)
-                    	*u8ptr++ = MSDC_FIFO_READ8();
+                    while (tail--)
+                        *u8ptr++ = MSDC_FIFO_READ8();
+                    size = 0;
                 }
             }
             MSG(FIO, "[SD%d] Read left bytes, RXFIFOCNT: %d, Left: %d/%d\n",
@@ -2064,11 +2067,14 @@ int msdc_pio_write_word(struct mmc_host *host, u32 *ptr, u32 size)
                     MSDC_FIFO_WRITE32(*ptr); ptr++;
                     size -= 4;
                 } else {
-                     u8ptr = (u8*)ptr;
-					 while(size --){
-                    	 MSDC_FIFO_WRITE8(*u8ptr);
-						 u8ptr++;
-					 	}
+                    unsigned int tail = size;
+
+                    u8ptr = (u8*)ptr;
+                    while (tail--) {
+                        MSDC_FIFO_WRITE8(*u8ptr);
+                        u8ptr++;
+                    }
+                    size = 0;
                 }
             }
         }

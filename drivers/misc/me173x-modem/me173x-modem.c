@@ -481,6 +481,47 @@ static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
 	return 0;
 }
 
+static void me173x_dump_card_ids(struct device *dev)
+{
+	u8 ptr[3] = { 0 }, code, len, v[8];
+	unsigned int addr;
+	int ret, n, k;
+
+	ret = me173x_sdio_readb(0, 0x09, &ptr[0]);
+	ret |= me173x_sdio_readb(0, 0x0a, &ptr[1]);
+	ret |= me173x_sdio_readb(0, 0x0b, &ptr[2]);
+	addr = ptr[0] | (ptr[1] << 8) | (ptr[2] << 16);
+	dev_info(dev, "CIS ptr=0x%06x ret=%d\n", addr, ret);
+	for (n = 0; n < 64 && addr < 0x2000; n++) {
+		if (me173x_sdio_readb(0, addr, &code))
+			break;
+		if (code == 0xff) {
+			dev_info(dev, "CIS end at 0x%x\n", addr);
+			break;
+		}
+		if (me173x_sdio_readb(0, addr + 1, &len))
+			break;
+		memset(v, 0, sizeof(v));
+		for (k = 0; k < min_t(int, len, 8); k++)
+			me173x_sdio_readb(0, addr + 2 + k, &v[k]);
+		dev_info(dev, "CIS tpl[%d] @0x%x code=0x%02x len=%u data=%*ph\n",
+			 n, addr, code, len, min_t(int, len, 8), v);
+		addr += 2 + len;
+	}
+
+	for (n = 0; n < 3; n++) {
+		u8 id[4] = { 0 }, bs[2] = { 0 };
+
+		for (k = 0; k < 4; k++)
+			me173x_sdio_readb(0, 0x100 * n + k, &id[k]);
+		me173x_sdio_readb(0, 0x100 * n + 0x10, &bs[0]);
+		me173x_sdio_readb(0, 0x100 * n + 0x11, &bs[1]);
+		dev_info(dev, "FBR%u id vendor=0x%04x device=0x%04x blk=0x%04x\n",
+			 n, id[0] | (id[1] << 8), id[2] | (id[3] << 8),
+			 bs[0] | (bs[1] << 8));
+	}
+}
+
 static int me173x_enable_func1_raw(struct device *dev)
 {
 	u8 ioe = 0, ior = 0;
@@ -680,25 +721,7 @@ static int me173x_modem_work(void *data)
 	if (kthread_should_stop())
 		goto out;
 
-	{
-		u8 v[4];
-		int k;
-
-		for (k = 0; k < 4; k++)
-			me173x_sdio_readb(0, 0x100 + k, &v[k]);
-		dev_info(dev, "FBR1 id vendor=0x%04x device=0x%04x\n",
-			 v[0] | (v[1] << 8), v[2] | (v[3] << 8));
-		for (k = 0; k < 4; k++)
-			me173x_sdio_readb(0, 0x200 + k, &v[k]);
-		dev_info(dev, "FBR2 id vendor=0x%04x device=0x%04x\n",
-			 v[0] | (v[1] << 8), v[2] | (v[3] << 8));
-		me173x_sdio_readb(0, 0x0A, &v[0]);
-		me173x_sdio_readb(0, 0x07, &v[1]);
-		me173x_sdio_readb(0, 0x03, &v[2]);
-		dev_info(dev, "CCCR SDIO=0x%02x BUSIF=0x%02x IOR=0x%02x\n",
-			 v[0], v[1], v[2]);
-	}
-
+	me173x_dump_card_ids(dev);
 	ret = me173x_sdio_enable_func1();
 	if (ret)
 		ret = me173x_enable_func1_raw(dev);

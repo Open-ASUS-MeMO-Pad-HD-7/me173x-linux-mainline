@@ -611,10 +611,20 @@ static int mt_write_fifo (struct mt_ep *endpoint)
             cp = urb->buffer + endpoint->sent;
 
             //USB_LOG("---------write USB fifo---------\n");
+            /* FIFO is 32-bit wide: push whole words and only the
+             * tail byte-wise.  Byte-at-a-time MMIO writes were
+             * costing several us per 512-byte packet.
+             */
+            while (count >= 4)
+            {
+                u32 word = (u32) cp[0] | ((u32) cp[1] << 8) |
+                           ((u32) cp[2] << 16) | ((u32) cp[3] << 24);
+                __raw_writel (word, FIFO (ep_num));
+                cp += 4;
+                count -= 4;
+            }
             while (count > 0)
             {
-                //USB_LOG("%c",*cp);
-                //print("%c",*cp);
                 __raw_writeb (*cp, FIFO (ep_num));
                 cp++;
                 count--;

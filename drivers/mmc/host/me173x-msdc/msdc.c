@@ -3480,6 +3480,11 @@ int msdc_init(struct mmc_host *host, int id)
                    (id == 3) ? MSDC_SMPL_FALLING : msdc_cap.cmd_edge);
     MSDC_SET_FIELD(MSDC_IOCON, MSDC_IOCON_DSPL,
                    (id == 3) ? MSDC_SMPL_FALLING : msdc_cap.data_edge);
+    /* The stock MSDC3 board config also selects the falling edge for
+     * write data.  Without W_D_SMPL the register reset value is rising,
+     * which leaves CMD53 writes with a data CRC error at HS clock. */
+    MSDC_SET_FIELD(MSDC_IOCON, MSDC_IOCON_W_D_SMPL,
+                   (id == 3) ? MSDC_SMPL_FALLING : msdc_cap.data_edge);
 
     /* write crc timeout detection */
     MSDC_SET_FIELD(MSDC_PATCH_BIT0, 1 << 30, 1);

@@ -17,6 +17,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
+#include <asm/barrier.h>
 
 #define KP_STA		0x00
 #define KP_MEM1		0x04
@@ -90,6 +91,18 @@ static void me173x_kpd_work(struct work_struct *work)
 static irqreturn_t me173x_kpd_irq(int irq, void *dev_id)
 {
 	struct me173x_kpd *kpd = dev_id;
+	u32 lo, hi, ctl, tval, cval_lo, cval_hi;
+
+	asm volatile("mrrc p15, 0, %0, %1, c14" : "=r" (lo), "=r" (hi));
+	asm volatile("mrc p15, 0, %0, c14, c2, 1" : "=r" (ctl));
+	asm volatile("mrc p15, 0, %0, c14, c2, 0" : "=r" (tval));
+	asm volatile("mrrc p15, 2, %0, %1, c14" : "=r" (cval_lo), "=r" (cval_hi));
+	pr_err("KPDDBG cpu=%d CNTPCT=%08x.%08x CTL=%08x TVAL=%08x CVAL=%08x.%08x J=%lu\n",
+	       smp_processor_id(), hi, lo, ctl, tval, cval_hi, cval_lo, jiffies);
+	/* Manual rescue: re-arm the local timer in case the wrap guard fails. */
+	asm volatile("mcr p15, 0, %0, c14, c2, 0" : : "r" (130000U));
+	asm volatile("mcr p15, 0, %0, c14, c2, 1" : : "r" (1U));
+	isb();
 
 	pm_wakeup_event(kpd->dev, 0);
 	disable_irq_nosync(irq);

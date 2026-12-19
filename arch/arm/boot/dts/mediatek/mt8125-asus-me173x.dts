@@ -68,6 +68,7 @@
 
 		cpu-routines {
 			compatible = "me173x,cpu-routines";
+			interrupts = <GIC_SPI 113 IRQ_TYPE_LEVEL_LOW>;
 			status = "okay";
 		};
 

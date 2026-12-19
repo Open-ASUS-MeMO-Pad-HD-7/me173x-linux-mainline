@@ -56,6 +56,12 @@ static struct clock_event_device __percpu *arch_timer_evt;
 static enum arch_timer_ppi_nr arch_timer_uses_ppi __ro_after_init = ARCH_TIMER_VIRT_PPI;
 static bool arch_timer_c3stop __ro_after_init;
 static bool arch_counter_suspend_stop __ro_after_init;
+/* MediaTek MT8125 (GPT6 / generic timer counter) is fed by a 13 MHz
+ * 32-bit rollover counter; its physical timer comparator wedges when
+ * programmed across the low-32 rollover, so use the stock relative TVAL
+ * programming and 32-bit clocksource/sched_clock masks.  The GPT3 wrap
+ * guard in me173x-cpu-routines re-arms timers after each rollover. */
+static bool arch_timer_32bit_counter __ro_after_init;
 static enum vdso_clock_mode vdso_default = VDSO_CLOCKMODE_ARCHTIMER;
 
 static cpumask_t evtstrm_available = CPU_MASK_NONE;
@@ -78,6 +84,9 @@ early_param("clocksource.arm_arch_timer.evtstrm", early_evtstrm_cfg);
 static int arch_counter_get_width(void)
 {
 	u64 min_cycles = MIN_ROLLOVER_SECS * arch_timer_rate;
+
+	if (arch_timer_32bit_counter)
+		return 32;
 
 	/* guarantee the returned width is within the valid range */
 	return clamp_val(ilog2(min_cycles - 1) + 1, 56, 64);
@@ -619,12 +628,32 @@ static __always_inline void set_next_event(const int access, unsigned long evt,
 	ctrl |= ARCH_TIMER_CTRL_ENABLE;
 	ctrl &= ~ARCH_TIMER_CTRL_IT_MASK;
 
-	if (access == ARCH_TIMER_PHYS_ACCESS)
-		cnt = __arch_counter_get_cntpct();
-	else
-		cnt = __arch_counter_get_cntvct();
+	if (access == ARCH_TIMER_PHYS_ACCESS && arch_timer_32bit_counter) {
+		/* Relative 32-bit TVAL, like the stock ca7_timer.  The
+		 * physical timer comparator wedges if programmed across
+		 * the 32-bit low-word rollover, so clamp an event that
+		 * would cross it just before the wrap; the GPT3 wrap
+		 * guard in me173x-cpu-routines re-arms timers after the
+		 * rollover.
+		 */
+		u32 now = (u32)__arch_counter_get_cntpct();
+		u32 rem = 0xffffffffU - now;
+		u32 val = (u32)evt;
 
-	arch_timer_reg_write_cp15(access, ARCH_TIMER_REG_CVAL, evt + cnt);
+		if (val > rem)
+			val = rem > 1 ? rem - 1 : 1;
+		asm volatile("mcr p15, 0, %0, c14, c2, 0"
+			     : : "r" (val));
+	} else {
+		if (access == ARCH_TIMER_PHYS_ACCESS)
+			cnt = __arch_counter_get_cntpct();
+		else
+			cnt = __arch_counter_get_cntvct();
+
+		arch_timer_reg_write_cp15(access, ARCH_TIMER_REG_CVAL,
+					  evt + cnt);
+	}
+
 	arch_timer_reg_write_cp15(access, ARCH_TIMER_REG_CTRL, ctrl);
 }
 
@@ -644,6 +673,10 @@ static int arch_timer_set_next_event_phys(unsigned long evt,
 
 static u64 __arch_timer_check_delta(void)
 {
+	if (arch_timer_32bit_counter) {
+		/* TVAL is signed: at most 31 bits of magnitude. */
+		return CLOCKSOURCE_MASK(31);
+	}
 #ifdef CONFIG_ARM64
 	const struct midr_range broken_cval_midrs[] = {
 		/*
@@ -1182,6 +1215,9 @@ static int __init arch_timer_of_init(struct device_node *np)
 
 	rate = arch_timer_get_cntfrq();
 	arch_timer_of_configure_rate(rate, np);
+
+	if (of_machine_is_compatible("mediatek,mt8125"))
+		arch_timer_32bit_counter = true;
 
 	arch_timer_c3stop = !of_property_read_bool(np, "always-on");
 

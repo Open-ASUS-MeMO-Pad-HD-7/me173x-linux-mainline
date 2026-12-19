@@ -24,6 +24,7 @@
 #include <linux/cpuidle.h>
 #include <linux/delay.h>
 #include <linux/init.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -32,8 +33,10 @@
 #include <linux/sched/clock.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/smp.h>
 #include <linux/spinlock.h>
 #include <linux/threads.h>
+#include <linux/workqueue.h>
 #include <asm/barrier.h>
 #include <asm/memory.h>
 #include <asm/smp.h>
@@ -262,6 +265,29 @@ struct me173x_cpu_routines {
 
 static struct me173x_cpu_routines *me173x_routines;
 
+/* GPT register layout (base 0x10008000): common IRQ block, then one
+ * 0x10-byte block per GPT1..GPT6.  GPT6 is the free-running 13 MHz
+ * system counter feeding CNTPCT; GPT4 is the stock DPIDLE wake timer;
+ * GPT3 is the stock SYSCCNT assist slot and is used here as the
+ * 32-bit-rollover guard for the architected physical timers.
+ */
+#define ME173X_GPT_IRQ_EN	0x00
+#define ME173X_GPT_IRQ_STA	0x04
+#define ME173X_GPT_IRQ_ACK	0x08
+#define ME173X_GPT3		0x30
+#define ME173X_GPT4		0x40
+#define ME173X_GPT6		0x60
+#define ME173X_GPT_CON		0x00
+#define ME173X_GPT_CLK		0x04
+#define ME173X_GPT_CNT		0x08
+#define ME173X_GPT_CMP		0x0c
+#define ME173X_GPT_CNTH		0x18
+#define ME173X_GPT_WRAP_POST	260000U	/* 20 ms after low-32 wrap */
+
+static bool me173x_gpt4_woke;
+static DEFINE_PER_CPU(call_single_data_t, me173x_kick_csd);
+static atomic_t me173x_wrap_kicks = ATOMIC_INIT(0);
+
 static inline u32 spm_read(u32 off)
 {
 	return readl(me173x_routines->spm + off);
@@ -476,17 +502,162 @@ static inline void me173x_cntp_set_next(u32 evt)
 	isb();
 }
 
+static inline u64 me173x_cntpct(void)
+{
+	u32 lo, hi;
+
+	asm volatile("mrrc p15, 0, %0, %1, c14" : "=r" (lo), "=r" (hi));
+	return ((u64)hi << 32) | lo;
+}
+
+static void me173x_dbg_workfn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(me173x_dbg_work, me173x_dbg_workfn);
+
+static void me173x_dbg_workfn(struct work_struct *work)
+{
+	u64 pct = me173x_cntpct();
+	void __iomem *g = me173x_routines->gpt;
+
+	pr_info("me173x-dbg: CNTPCT=%08x.%08x GPT6 cnt=%08x cnth=%08x gpt3con=%08x gpt3cnt=%08x gpt4cnt=%08x\n",
+		(u32)(pct >> 32), (u32)pct,
+		readl(g + 0x68), readl(g + 0x78),
+		readl(g + 0x30), readl(g + 0x38),
+		readl(g + 0x48));
+	schedule_delayed_work(&me173x_dbg_work, msecs_to_jiffies(1000));
+}
+
+/* The Cortex-A7 physical timer comparator on this SoC wedges when
+ * the event being programmed crosses the 32-bit rollover of the
+ * 13 MHz counter: CNTP_CVAL stays at ...fffffffe, CNTP_CTL remains
+ * ENABLE|!IMASK, but the PPI never fires again.  Stock avoids this
+ * with the GPT3 "syscnt assist" IRQ every 2^32 ticks; do the same,
+ * but align GPT3 to the counter rollover and re-arm any local timer
+ * whose comparator target is already in the past.
+ */
+static u64 me173x_gpt6_now(void)
+{
+	void __iomem *g = me173x_routines->gpt + ME173X_GPT6;
+	u32 hi1, lo, hi2;
+
+	do {
+		hi1 = readl(g + ME173X_GPT_CNTH);
+		lo = readl(g + ME173X_GPT_CNT);
+		hi2 = readl(g + ME173X_GPT_CNTH);
+	} while (hi1 != hi2);
+
+	return ((u64)hi2 << 32) | lo;
+}
+
+static void me173x_arch_timer_repair(void *info)
+{
+	u32 ctl, cval_lo, cval_hi, cnt_lo;
+	u64 cval, now;
+	s32 rem;
+
+	asm volatile("mrc p15, 0, %0, c14, c2, 1" : "=r"(ctl));
+	if (!(ctl & 1U) || (ctl & 2U))
+		return;
+
+	asm volatile("mrrc p15, 2, %0, %1, c14"
+		     : "=r"(cval_lo), "=r"(cval_hi));
+	cval = ((u64)cval_hi << 32) | cval_lo;
+
+	now = me173x_gpt6_now();
+	cnt_lo = readl(me173x_routines->gpt + ME173X_GPT6 + ME173X_GPT_CNT);
+	rem = (s32)(cval_lo - cnt_lo);
+	if (cval > now) {
+		/* Right after the rollover the CP15 counter's high word
+		 * can still read one behind GPT6.  If the low-word
+		 * deadline is only slightly in the past, it is a stuck
+		 * comparator, not a timer armed >165 s into the future.
+		 */
+		if (!(rem < 0 && rem > -13000000))
+			return;
+	}
+
+	/* Target is in the past: force an immediate timer event so the
+	 * clockevents core reprograms from a clean post-wrap counter.
+	 */
+	me173x_cntp_set_next(1);
+	atomic_inc(&me173x_wrap_kicks);
+}
+
+static u32 me173x_gpt3_next_delta(void)
+{
+	u32 cur = readl(me173x_routines->gpt + ME173X_GPT6 + ME173X_GPT_CNT);
+	u32 delta = ME173X_GPT_WRAP_POST - cur;	/* mod 2^32 */
+
+	if (!delta)
+		delta = 1;
+	/* Never use the very last compare values of a 32-bit GPT. */
+	if (delta > 0xfffffff0U)
+		delta = 0xf0000000U;
+	return delta;
+}
+
+static void me173x_gpt3_arm_next(void)
+{
+	void __iomem *g = me173x_routines->gpt + ME173X_GPT3;
+	u32 delta = me173x_gpt3_next_delta();
+
+	writel(0, g + ME173X_GPT_CON);
+	writel(2U, g + ME173X_GPT_CON);	/* clear counter */
+	while (readl(g + ME173X_GPT_CNT))
+		;
+	writel(delta, g + ME173X_GPT_CMP);
+	writel(1U, g + ME173X_GPT_CON);	/* one-shot, enable */
+}
+
+static irqreturn_t me173x_gpt_irq(int irq, void *dev_id)
+{
+	void __iomem *gpt = me173x_routines->gpt;
+	u32 sta = readl(gpt + ME173X_GPT_IRQ_STA);
+	u32 ack = 0;
+	bool wrap = false;
+	int cpu;
+
+	if (sta & (1U << 2)) {
+		ack |= 1U << 2;		/* GPT3 rollover guard */
+		wrap = true;
+	}
+	if (sta & (1U << 3)) {
+		ack |= 1U << 3;		/* GPT4 DPIDLE wake */
+		WRITE_ONCE(me173x_gpt4_woke, true);
+	}
+	if (!ack)
+		return IRQ_NONE;
+	writel(ack, gpt + ME173X_GPT_IRQ_ACK);
+
+	if (wrap) {
+		me173x_arch_timer_repair(NULL);
+		for_each_online_cpu(cpu) {
+			call_single_data_t *csd;
+
+			if (cpu == smp_processor_id())
+				continue;
+			csd = per_cpu_ptr(&me173x_kick_csd, cpu);
+			csd->func = me173x_arch_timer_repair;
+			csd->info = NULL;
+			smp_call_function_single_async(cpu, csd);
+		}
+		me173x_gpt3_arm_next();
+		pr_info("me173x-cpu-routines: GPT3 timer wrap guard fired (kicks=%d)\n",
+			atomic_read(&me173x_wrap_kicks));
+	}
+	return IRQ_HANDLED;
+}
+
 /* Stock dpidle_before_wfi()/after_wfi(): GPT4 is armed with the
  * remaining local-timer ticks and becomes the SPM wake source
  * (WAKE_SRC_GPT), then the local timer is re-armed on wake.
  * GPT4 block at 0x10008040, SYS 13 MHz / 1, one-shot.
  */
-#define ME173X_GPT4		0x40
 static void me173x_gpt4_arm(u32 ticks)
 {
 	u32 con;
 
-	writel(ticks, me173x_routines->gpt + ME173X_GPT4 + 0x0c);
+	WRITE_ONCE(me173x_gpt4_woke, false);
+	writel(ticks, me173x_routines->gpt + ME173X_GPT4 + ME173X_GPT_CMP);
 	con = readl(me173x_routines->gpt + ME173X_GPT4);
 	writel(con | 2U, me173x_routines->gpt + ME173X_GPT4);
 	while (readl(me173x_routines->gpt + ME173X_GPT4 + 0x08))
@@ -497,20 +668,25 @@ static void me173x_gpt4_arm(u32 ticks)
 static void me173x_gpt4_finish(void)
 {
 	u32 base = ME173X_GPT4;
-	u32 sta = readl(me173x_routines->gpt + 0x04);
+	u32 sta = readl(me173x_routines->gpt + ME173X_GPT_IRQ_STA);
 	u32 cnt, cmp;
 
-	if (sta & (1U << 3)) {
-		/* woken by WAKEUP_GPT: fire the local timer now */
-		writel(1U << 3, me173x_routines->gpt + 0x08);
+	if (READ_ONCE(me173x_gpt4_woke)) {
+		WRITE_ONCE(me173x_gpt4_woke, false);
 		me173x_cntp_set_next(1);
 		return;
 	}
-	cnt = readl(me173x_routines->gpt + base + 0x08);
-	cmp = readl(me173x_routines->gpt + base + 0x0c);
+	if (sta & (1U << 3)) {
+		/* woken by WAKEUP_GPT: fire the local timer now */
+		writel(1U << 3, me173x_routines->gpt + ME173X_GPT_IRQ_ACK);
+		me173x_cntp_set_next(1);
+		return;
+	}
+	cnt = readl(me173x_routines->gpt + base + ME173X_GPT_CNT);
+	cmp = readl(me173x_routines->gpt + base + ME173X_GPT_CMP);
 	writel(readl(me173x_routines->gpt + base) & ~1U,
 	       me173x_routines->gpt + base);
-	writel(1U << 3, me173x_routines->gpt + 0x08);
+	writel(1U << 3, me173x_routines->gpt + ME173X_GPT_IRQ_ACK);
 	me173x_cntp_set_next((s32)(cmp - cnt) > 0 ? cmp - cnt : 1U);
 }
 
@@ -627,10 +803,31 @@ static int me173x_cpu_routines_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	/* GPT4 one-shot, 13 MHz sys clock, IRQ bit enabled, stopped. */
 	writel(0, me173x_routines->gpt + ME173X_GPT4);
-	writel(0, me173x_routines->gpt + ME173X_GPT4 + 0x04);
-	writel(0, me173x_routines->gpt + ME173X_GPT4 + 0x0c);
-	writel(1U << 3, me173x_routines->gpt + 0x08);
-	writel(readl(me173x_routines->gpt) | (1U << 3), me173x_routines->gpt);
+	writel(0, me173x_routines->gpt + ME173X_GPT4 + ME173X_GPT_CLK);
+	writel(0, me173x_routines->gpt + ME173X_GPT4 + ME173X_GPT_CMP);
+	writel(1U << 3, me173x_routines->gpt + ME173X_GPT_IRQ_ACK);
+
+	/* GPT3: 13 MHz one-shot rollover guard for arch timer events. */
+	writel(0, me173x_routines->gpt + ME173X_GPT3);
+	writel(0, me173x_routines->gpt + ME173X_GPT3 + ME173X_GPT_CLK);
+	writel(0, me173x_routines->gpt + ME173X_GPT3 + ME173X_GPT_CMP);
+	writel(1U << 2, me173x_routines->gpt + ME173X_GPT_IRQ_ACK);
+	writel(readl(me173x_routines->gpt) | (1U << 3) | (1U << 2),
+	       me173x_routines->gpt);
+
+	ret = platform_get_irq(pdev, 0);
+	if (ret < 0) {
+		dev_err(dev, "missing GPT IRQ: %d\n", ret);
+		return ret;
+	}
+	ret = devm_request_irq(dev, ret, me173x_gpt_irq, IRQF_TIMER,
+			       "me173x-gpt-wrap", NULL);
+	if (ret) {
+		dev_err(dev, "request GPT IRQ failed: %d\n", ret);
+		return ret;
+	}
+	me173x_gpt3_arm_next();
+	schedule_delayed_work(&me173x_dbg_work, msecs_to_jiffies(1000));
 
 	ret = cpuidle_register(&me173x_cpu_routines_drv, NULL);
 	if (ret) {

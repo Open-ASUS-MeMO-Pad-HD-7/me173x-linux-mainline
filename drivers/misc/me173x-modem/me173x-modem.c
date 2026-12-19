@@ -516,11 +516,112 @@ static void me173x_probe_pins(struct device *dev)
 	iounmap(gpio);
 }
 
+static void me173x_uart_putc(void __iomem *uart, u8 c)
+{
+	int n;
+
+	for (n = 0; n < 20000; n++) {
+		if (readl(uart + 0x14) & 0x20) {	/* THRE */
+			writel(c, uart + 0x00);
+			return;
+		}
+		udelay(1);
+	}
+}
+
+/* STP UART frame (vendor stp_core.c fullset mode):
+ * [0x80 | seq<<3 | ack, type<<4 | len_hi, len_lo,
+ *  sum of the first three] payload, crc16(payload) little endian.
+ */
+static void me173x_uart_send_stp(void __iomem *uart, const u8 *payload,
+				 unsigned int len, u8 type, u8 seq, u8 ack,
+				 int hdr3_zero)
+{
+	u8 hdr[4];
+	u16 crc = me173x_stp_crc16(payload, len);
+	unsigned int k;
+
+	hdr[0] = 0x80 | (seq << 3) | ack;
+	hdr[1] = (type << 4) | ((len >> 8) & 0x0f);
+	hdr[2] = len & 0xff;
+	hdr[3] = hdr3_zero ? 0 : (hdr[0] + hdr[1] + hdr[2]);
+	for (k = 0; k < 4; k++)
+		me173x_uart_putc(uart, hdr[k]);
+	for (k = 0; k < len; k++)
+		me173x_uart_putc(uart, payload[k]);
+	me173x_uart_putc(uart, crc & 0xff);
+	me173x_uart_putc(uart, crc >> 8);
+	pr_info("me173x-modem: UART STP TX hdr=%*ph payload=%*ph crc=0x%04x\n",
+		4, hdr, len, payload, crc);
+}
+
 #define ME173X_PERI_BASE	0xF0003000
 #define ME173X_PERI_PDN0_CLR	0x0010
 #define ME173X_PERI_PDN0_STA	0x0018
 #define ME173X_UART2_BASE	0x11008000
 #define ME173X_UART2_CLK_BIT	23	/* MT_CG_PERI0_UART1 */
+
+static int combo_reset;
+module_param(combo_reset, int, 0644);
+MODULE_PARM_DESC(combo_reset, "Pulse the MT6628 reset GPIO before bring-up");
+static int combo_pmu = -1;
+module_param(combo_pmu, int, 0644);
+MODULE_PARM_DESC(combo_pmu, "Drive the MT6628 PMU enable GPIO (176) to this level");
+
+static void me173x_combo_reset(struct device *dev)
+{
+	void __iomem *gpio;
+	unsigned int m_off = 0xC00 + (225 / 5) * 16;
+	unsigned int m_sh = (225 % 5) * 3;
+	unsigned int w_off = 0x000 + (225 / 16) * 16;
+	unsigned int bit = 225 % 16;
+	unsigned int pw_off = 0x000 + (176 / 16) * 16;
+	unsigned int pw_bit = 176 % 16;
+	unsigned int pm_off = 0xC00 + (176 / 5) * 16;
+	unsigned int pm_sh = (176 % 5) * 3;
+
+	gpio = ioremap(ME173X_GPIO_BASE, ME173X_GPIO_SIZE);
+	if (!gpio) {
+		dev_info(dev, "combo reset: gpio ioremap failed\n");
+		return;
+	}
+	dev_info(dev, "combo pins: RST225 mode=%u dir=%u dout=%u din=%u | PMU176 mode=%u dir=%u dout=%u din=%u\n",
+		 (readw(gpio + m_off) >> m_sh) & 7,
+		 (readw(gpio + w_off) >> bit) & 1,
+		 (readw(gpio + 0x800 + w_off - 0x000) >> bit) & 1,
+		 (readw(gpio + 0xa00 + w_off - 0x000) >> bit) & 1,
+		 (readw(gpio + pm_off) >> pm_sh) & 7,
+		 (readw(gpio + pw_off) >> pw_bit) & 1,
+		 (readw(gpio + 0x800 + pw_off) >> pw_bit) & 1,
+		 (readw(gpio + 0xa00 + pw_off) >> pw_bit) & 1);
+
+	/* GPIO mode, output, high, then a 20 ms low pulse. */
+	writew(7 << m_sh, gpio + m_off + 8);
+	writew(0, gpio + m_off + 4);
+	writew(BIT(bit), gpio + w_off + 4);
+	writew(BIT(bit), gpio + 0x800 + w_off - 0x000 + 4);
+	mdelay(5);
+	writew(BIT(bit), gpio + w_off + 8);
+	mdelay(20);
+	writew(BIT(bit), gpio + w_off + 4);
+	mdelay(50);
+	dev_info(dev, "combo reset pulsed, RST dout now=%u\n",
+		 (readw(gpio + 0x800 + w_off - 0x000) >> bit) & 1);
+	if (combo_pmu >= 0) {
+		writew(7 << pm_sh, gpio + pm_off + 8);
+		writew(0, gpio + pm_off + 4);
+		writew(BIT(pw_bit), gpio + pw_off + 4);
+		if (combo_pmu)
+			writew(BIT(pw_bit), gpio + 0x800 + pw_off - 0x000 + 4);
+		else
+			writew(BIT(pw_bit), gpio + 0x800 + pw_off - 0x000 + 8);
+		mdelay(20);
+		dev_info(dev, "combo PMU176 driven to %d, dout now=%u\n",
+			 combo_pmu,
+			 (readw(gpio + 0x800 + pw_off - 0x000) >> pw_bit) & 1);
+	}
+	iounmap(gpio);
+}
 
 static void me173x_uart_probe(struct device *dev)
 {
@@ -590,44 +691,64 @@ static void me173x_uart_probe(struct device *dev)
 	 * with the MTK highspeed register (quot 1, 6 samples).
 	 */
 	{
-		int idx, n;
+		static const unsigned int rates[] = {
+			115200, 230400, 460800, 921600,
+			1500000, 2000000, 3000000, 4000000,
+		};
+		static const u8 patch_addr_cmd[] = {
+			0x01, 0x08, 0x10, 0x00,
+			0x01, 0x01, 0x00, 0x01,
+			0xD4, 0x01, 0x09, 0xF0,
+			0x00, 0x00, 0x00, 0x00,
+		};
+		unsigned int r;
+		int v;
 
-		for (idx = 0; idx < 2; idx++) {
-			if (idx == 0) {
-				writel(0x80, uart + 0x0c);
-				writel(14, uart + 0x00);
-				writel(0, uart + 0x04);
-				writel(0x03, uart + 0x0c);
-				writel(0, uart + 0x24);
-			} else {
-				writel(0x80, uart + 0x0c);
-				writel(1, uart + 0x00);
-				writel(0, uart + 0x04);
-				writel(0x03, uart + 0x0c);
-				writel(0x03, uart + 0x24);
-				writel(5, uart + 0x28);
-				writel(2, uart + 0x2c);
-			}
+		for (r = 0; r < ARRAY_SIZE(rates); r++) {
+			unsigned int baud = rates[r];
+			unsigned int quot, sc, frac, sp;
+			int n;
+
+			quot = DIV_ROUND_UP(26000000, 256 * baud);
+			if (!quot)
+				quot = 1;
+			sc = 26000000 / (baud * quot) - 1;
+			frac = ((26000000u * 100) / baud / quot) % 100;
+			sp = sc * frac / 100;
+
+			writel(0x80, uart + 0x0c);
+			writel(quot & 0xff, uart + 0x00);
+			writel((quot >> 8) & 0xff, uart + 0x04);
+			writel(0x03, uart + 0x0c);
+			writel(0x03, uart + 0x24);
+			writel(sc, uart + 0x28);
+			writel(sp, uart + 0x2c);
 			writel(0x07, uart + 0x08);
-			got = 0;
-			for (n = 0; n < 5000 && got < 16; n++) {
+
+			for (v = 0; v < 2 && !got; v++) {
+				me173x_uart_send_stp(uart, patch_addr_cmd,
+						     sizeof(patch_addr_cmd),
+						     4, 0, 0, v);
+				got = 0;
+				for (n = 0; n < 700 && got < 32; n++) {
 				if (readl(uart + 0x14) & 1) {
 					u8 c = readl(uart + 0x00) & 0xff;
 
 					dev_info(dev,
-						 "UART2 RX[%d]=0x%02x '%c'\n",
-						 got, c,
+						 "UART2 RX@%u[%d]=0x%02x '%c'\n",
+						 baud, got, c,
 						 (c >= 32 && c < 127) ? c : '.');
 					got++;
-				} else {
-					udelay(200);
+					} else {
+						udelay(200);
+					}
 				}
 			}
-			dev_info(dev, "UART2 listen@%d done, got=%d\n",
-				 idx ? 4000000 : 115200, got);
+			dev_info(dev, "UART2 sweep@%u got=%d\n", baud, got);
+			if (got)
+				break;
 		}
 	}
-	iounmap(uart);
 }
 
 
@@ -891,6 +1012,8 @@ static int me173x_modem_work(void *data)
 	u32 reg = 0;
 	int i, ret;
 
+	if (combo_reset)
+		me173x_combo_reset(dev);
 	me173x_uart_probe(dev);
 
 	for (i = 0; i < 100 && !me173x_sdio_ready(); i++)

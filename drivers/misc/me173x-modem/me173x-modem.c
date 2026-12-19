@@ -78,7 +78,6 @@ MODULE_PARM_DESC(kallsyms_addr, "address of kallsyms_lookup_name for current-boo
 /* CHIER bits (mirror the CHISR positions) */
 #define ME173X_CHIER_INIT	(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(7))
 
-static struct completion me173x_modem_done;
 static struct task_struct *me173x_modem_task;
 
 static struct mmc_card *me173x_card;
@@ -811,6 +810,9 @@ static int me173x_modem_work(void *data)
 	}
 	me173x_attach_card_func(dev);
 
+	if (kthread_should_stop())
+		goto out;
+
 	ret = me173x_enable_func1_raw(dev);
 	dev_info(dev, "enable fn%u ret=%d\n", ME173X_SDIO_FN, ret);
 	if (ret)
@@ -819,12 +821,21 @@ static int me173x_modem_work(void *data)
 	me173x_sdio_readl(ME173X_SDIO_FN, ME173X_HIF_CCIR, &reg);
 	dev_info(dev, "fn%u CCIR=0x%08x\n", ME173X_SDIO_FN, reg);
 
+	if (kthread_should_stop())
+		goto out;
+
 	ret = me173x_hif_own_acquire(dev);
 	if (ret)
 		goto out;
 
+	if (kthread_should_stop())
+		goto out;
+
 	ret = me173x_sdio_writel(ME173X_SDIO_FN, ME173X_HIF_CHIER, 0xfffe);
 	dev_info(dev, "CHIER write ret=%d\n", ret);
+
+	if (kthread_should_stop())
+		goto out;
 
 	me173x_stp_exchange(dev, "patch_addr", patch_addr_cmd,
 			   sizeof(patch_addr_cmd));
@@ -842,23 +853,35 @@ static int me173x_modem_work(void *data)
 	}
 
 out:
-	complete(&me173x_modem_done);
 	return 0;
 }
 
 static int __init me173x_modem_init(void)
 {
-	init_completion(&me173x_modem_done);
 	me173x_modem_task = kthread_run(me173x_modem_work, NULL,
 					"me173x-modem");
-	if (IS_ERR(me173x_modem_task))
-		return PTR_ERR(me173x_modem_task);
+	if (IS_ERR(me173x_modem_task)) {
+		int err = PTR_ERR(me173x_modem_task);
+
+		me173x_modem_task = NULL;
+		return err;
+	}
 	return 0;
 }
 
 static void __exit me173x_modem_exit(void)
 {
-	wait_for_completion(&me173x_modem_done);
+	/*
+	 * Stop the worker via kthread_stop(), never via a private
+	 * completion: if the worker dies (e.g. an oops in a helper)
+	 * the kernel still wakes kthread_stop() through the task
+	 * exit completion, whereas a hand-rolled completion would
+	 * wedge rmmod in TASK_UNINTERRUPTIBLE forever.
+	 */
+	if (me173x_modem_task) {
+		kthread_stop(me173x_modem_task);
+		me173x_modem_task = NULL;
+	}
 	if (me173x_fake_func) {
 		struct mmc_card *card = me173x_fake_func->card;
 		if (card && card->io_func[ME173X_SDIO_FN - 1] == me173x_fake_func)

@@ -50,6 +50,12 @@ enum me173x_ecm_tx_state {
 static enum me173x_ecm_tx_state me173x_ecm_tx_state;
 static bool me173x_ecm_tx_zlp;
 static unsigned long me173x_ecm_rx_first_seen;
+static unsigned long me173x_ecm_last_activity;
+
+static inline void me173x_ecm_touch(void)
+{
+	me173x_ecm_last_activity = jiffies;
+}
 
 static void me173x_ecm_poll_tx(struct net_device *dev)
 {
@@ -65,6 +71,7 @@ static void me173x_ecm_poll_tx(struct net_device *dev)
 			break;
 		if (skb->len <= urb->buffer_length &&
 		    skb_linearize(skb) == 0) {
+			me173x_ecm_touch();
 			memcpy(urb->buffer, skb->data, skb->len);
 			urb->actual_length = skb->len;
 			ep->sent = 0;
@@ -120,6 +127,7 @@ static void me173x_ecm_poll_rx(struct net_device *dev)
 		me173x_ecm_rx_first_seen = 0;
 		return;
 	}
+	me173x_ecm_touch();
 	if (!me173x_ecm_rx_first_seen)
 		me173x_ecm_rx_first_seen = jiffies;
 
@@ -177,16 +185,43 @@ void me173x_ecm_poll(void)
 	me173x_ecm_poll_rx(dev);
 }
 
+/*
+ * True while a frame is in flight or queued: the poll thread must not
+ * sleep then, or bulk throughput collapses to one packet per jiffy
+ * (HZ=100 makes msleep(1) a full 10 ms).
+ */
+bool me173x_ecm_busy(void)
+{
+	struct mt_ep *rx_ep;
+
+	if (!me173x_ecm_ndev)
+		return false;
+	if (me173x_ecm_tx_state != ECM_TX_IDLE ||
+	    skb_queue_len(&me173x_ecm_tx_queue))
+		return true;
+	rx_ep = me173x_get_ep(ME173X_EP_ECM_OUT);
+	if (rx_ep && rx_ep->rcv_urb && rx_ep->rcv_urb->actual_length)
+		return true;
+	/* Keep polling for a grace period after the last packet: the
+	 * gaps between frames are otherwise long enough for the 1-2 ms
+	 * idle sleep to throttle a bulk IN stream to a few hundred KB/s.
+	 */
+	return time_before(jiffies, me173x_ecm_last_activity +
+			   msecs_to_jiffies(100));
+}
+
 static netdev_tx_t me173x_ecm_start_xmit(struct sk_buff *skb,
 					 struct net_device *dev)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&me173x_ecm_tx_lock, flags);
-	if (skb_queue_len(&me173x_ecm_tx_queue) < 128)
+	if (skb_queue_len(&me173x_ecm_tx_queue) < 128) {
+		me173x_ecm_touch();
 		__skb_queue_tail(&me173x_ecm_tx_queue, skb);
-	else
+	} else {
 		kfree_skb(skb);
+	}
 	spin_unlock_irqrestore(&me173x_ecm_tx_lock, flags);
 	return NETDEV_TX_OK;
 }

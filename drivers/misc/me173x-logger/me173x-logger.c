@@ -39,6 +39,7 @@ extern void mt_usb_disconnect_internal (void);
 extern int usb_configured;
 extern int me173x_ecm_init(void);
 extern void me173x_ecm_poll(void);
+extern bool me173x_ecm_busy(void);
 extern void me173x_ecm_exit(void);
 extern int g_usb_port_state;
 
@@ -196,8 +197,18 @@ static int me173x_logger_thread_fn(void *data)
 			for (i = 0; i < pmsg.outbuf_len; i++)
 				mt_usbtty_putc(me173x_pbufs.outbuf[i], 0);
 			seq = pmsg.seq + 1;
+		} else if (me173x_ecm_busy()) {
+			/* Transfer in flight: poll the endpoints without
+			 * sleeping.  At HZ=100 msleep(1) is 10 ms, which
+			 * caps the polled USB stack at a few hundred KB/s.
+			 */
+			udelay(50);
+			cond_resched();
 		} else {
-			msleep(1);
+			/* Idle: short hrtimer sleep keeps RX latency
+			 * low without spinning a core.
+			 */
+			usleep_range(1000, 2000);
 		}
 	}
 

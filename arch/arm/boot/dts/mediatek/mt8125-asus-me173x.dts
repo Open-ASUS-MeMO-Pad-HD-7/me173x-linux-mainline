@@ -8,7 +8,8 @@
 
 / {
 	model = "ASUS MeMO Pad HD 7 (ME173X)";
-	compatible = "asus,me173x", "mediatek,mt8125";
+	compatible = "asus,me173x", "mediatek,mt8125",
+		     "mediatek,MediaTek MT8125";
 
 	chosen {
 		#address-cells = <1>;

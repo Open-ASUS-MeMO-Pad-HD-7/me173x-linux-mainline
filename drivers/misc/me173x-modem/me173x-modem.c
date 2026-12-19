@@ -577,14 +577,8 @@ static int me173x_stp_exchange(struct device *dev, const char *tag,
 	me173x_sdio_readl(ME173X_SDIO_FN, ME173X_HIF_CHISR, &chisr);
 	dev_info(dev, "%s pre-TX CHISR=0x%08x\n", tag, chisr);
 
-	/* CMD53 data phase CRC-errors at 50 MHz on this host; CMD52
-	 * single-byte FIFO pushes work at both probe and HS rates. */
-	for (i = 0; i < xfer_len; i++) {
-		ret = me173x_sdio_writeb(ME173X_SDIO_FN, ME173X_HIF_CTDR,
-					 pkt[i]);
-		if (ret)
-			break;
-	}
+	ret = me173x_sdio_write_fifo(ME173X_SDIO_FN, ME173X_HIF_CTDR,
+				     pkt, xfer_len);
 	dev_info(dev, "%s TX %u bytes (hif_len=%u, stp_len=%u, payload=%u) ret=%d\n",
 		 tag, xfer_len, hif_len, stp_len, len, ret);
 	if (ret)
@@ -617,13 +611,9 @@ static int me173x_stp_exchange(struct device *dev, const char *tag,
 			rx_xfer = round_up(rx_xfer, 512);
 		rxbuf = kzalloc(rx_xfer, GFP_KERNEL);
 		if (rxbuf) {
-			for (i = 0; i < rx_xfer; i++) {
-				ret = me173x_sdio_readb(ME173X_SDIO_FN,
-							ME173X_HIF_CRDR,
-							&rxbuf[i]);
-				if (ret)
-					break;
-			}
+			ret = me173x_sdio_read_fifo(ME173X_SDIO_FN,
+						    ME173X_HIF_CRDR,
+						    rxbuf, rx_xfer);
 			dev_info(dev, "%s RX %u bytes ret=%d: %*ph\n",
 				 tag, rx_len, ret,
 				 (int)min_t(unsigned int, rx_len, 32), rxbuf);

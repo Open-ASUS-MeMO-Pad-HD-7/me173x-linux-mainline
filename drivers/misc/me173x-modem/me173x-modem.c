@@ -288,7 +288,7 @@ static int me173x_hif_own_acquire(struct device *dev)
 	if (ret)
 		return ret;
 
-	for (j = 0; j < 1200; j++) {
+	for (j = 0; j < 20000; j++) {
 		ret = me173x_sdio_readl(ME173X_SDIO_FN, ME173X_HIF_CHLPCR, &chlpcr);
 		if (ret)
 			break;
@@ -678,31 +678,6 @@ static int me173x_modem_work(void *data)
 
 	if (kthread_should_stop())
 		goto out;
-
-	/* Programmatic HIF reset without a reboot: cycle func1 off
-	 * and on through CCCR.  A reload after a previous session
-	 * otherwise inherits dirty FIFO/own state and the ownership
-	 * handshake never completes.  The glue enable below restores
-	 * the 512-byte function block size. */
-	{
-		u8 ioe = 0, ior = 0;
-		unsigned int tries;
-
-		ret = me173x_sdio_readb(0, 0x02, &ioe);
-		if (!ret)
-			ret = me173x_sdio_writeb(0, 0x02, ioe & ~BIT(1));
-		dev_info(dev, "func1 reset: disable ret=%d (ioe was 0x%02x)\n",
-			 ret, ioe);
-		msleep(100);
-		for (tries = 0; tries < 100; tries++) {
-			me173x_sdio_readb(0, 0x03, &ior);
-			if (!(ior & BIT(1)))
-				break;
-			msleep(1);
-		}
-		if (kthread_should_stop())
-			goto out;
-	}
 
 	ret = me173x_sdio_enable_func1();
 	if (ret)

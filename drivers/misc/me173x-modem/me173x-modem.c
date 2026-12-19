@@ -35,7 +35,7 @@
 
 #define ME173X_MODEM_FW_PATCH	"mt6628/mt6628_patch_e2_hdr.bin"
 
-#define ME173X_SDIO_FN	1	/* MT6628 function 1 = only function visible on MSDC3 */
+#define ME173X_SDIO_FN	1	/* MT6628 function 1 (role depends on card id) */
 #define ME173X_SDIO_FN_BIT	BIT(ME173X_SDIO_FN)
 
 /* STP HIF registers in function-1 space (32-bit, little endian). */
@@ -501,8 +501,11 @@ static int me173x_enable_func1_raw(struct device *dev)
 			return ret;
 	}
 
-	for (tries = 0; tries < 1000; tries++) {
+	for (tries = 0; tries < 20; tries++) {
 		ret = me173x_sdio_readb(0, 0x03, &ior);
+		if (tries == 0)
+			dev_info(dev, "raw func%u enable: IORx first read=0x%02x ret=%d\n",
+				 ME173X_SDIO_FN, ior, ret);
 		if (ret)
 			return ret;
 		if (ior & ME173X_SDIO_FN_BIT)
@@ -577,8 +580,12 @@ static int me173x_stp_exchange(struct device *dev, const char *tag,
 	me173x_sdio_readl(ME173X_SDIO_FN, ME173X_HIF_CHISR, &chisr);
 	dev_info(dev, "%s pre-TX CHISR=0x%08x\n", tag, chisr);
 
-	ret = me173x_sdio_write_fifo(ME173X_SDIO_FN, ME173X_HIF_CTDR,
-				     pkt, xfer_len);
+	for (i = 0; i < xfer_len; i++) {
+		ret = me173x_sdio_writeb(ME173X_SDIO_FN, ME173X_HIF_CTDR,
+					 pkt[i]);
+		if (ret)
+			break;
+	}
 	dev_info(dev, "%s TX %u bytes (hif_len=%u, stp_len=%u, payload=%u) ret=%d\n",
 		 tag, xfer_len, hif_len, stp_len, len, ret);
 	if (ret)
@@ -611,9 +618,13 @@ static int me173x_stp_exchange(struct device *dev, const char *tag,
 			rx_xfer = round_up(rx_xfer, 512);
 		rxbuf = kzalloc(rx_xfer, GFP_KERNEL);
 		if (rxbuf) {
-			ret = me173x_sdio_read_fifo(ME173X_SDIO_FN,
-						    ME173X_HIF_CRDR,
-						    rxbuf, rx_xfer);
+			for (i = 0; i < rx_xfer; i++) {
+				ret = me173x_sdio_readb(ME173X_SDIO_FN,
+							ME173X_HIF_CRDR,
+							&rxbuf[i]);
+				if (ret)
+					break;
+			}
 			dev_info(dev, "%s RX %u bytes ret=%d: %*ph\n",
 				 tag, rx_len, ret,
 				 (int)min_t(unsigned int, rx_len, 32), rxbuf);
@@ -668,6 +679,25 @@ static int me173x_modem_work(void *data)
 
 	if (kthread_should_stop())
 		goto out;
+
+	{
+		u8 v[4];
+		int k;
+
+		for (k = 0; k < 4; k++)
+			me173x_sdio_readb(0, 0x100 + k, &v[k]);
+		dev_info(dev, "FBR1 id vendor=0x%04x device=0x%04x\n",
+			 v[0] | (v[1] << 8), v[2] | (v[3] << 8));
+		for (k = 0; k < 4; k++)
+			me173x_sdio_readb(0, 0x200 + k, &v[k]);
+		dev_info(dev, "FBR2 id vendor=0x%04x device=0x%04x\n",
+			 v[0] | (v[1] << 8), v[2] | (v[3] << 8));
+		me173x_sdio_readb(0, 0x0A, &v[0]);
+		me173x_sdio_readb(0, 0x07, &v[1]);
+		me173x_sdio_readb(0, 0x03, &v[2]);
+		dev_info(dev, "CCCR SDIO=0x%02x BUSIF=0x%02x IOR=0x%02x\n",
+			 v[0], v[1], v[2]);
+	}
 
 	ret = me173x_sdio_enable_func1();
 	if (ret)

@@ -2263,12 +2263,21 @@ static int me173x_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *fun
 
     BUG_ON(*prev);
 
+    {
+        unsigned int tpl_count = 0;
+
     do {
         unsigned char tpl_code, tpl_link;
 
         cond_resched();
-        if (ptr > start + 0x1000) { /* CIS lives in a small window after its base */
-            printf("CIS scan runaway at ptr 0x%x (base 0x%x), stopping\n", ptr, start);
+        /* Hard iteration bound: garbage CMD52 replies (e.g. zeroed
+         * code/link pairs from a not-yet-ready chip) otherwise walk
+         * the pointer two bytes at a time for thousands of tuples,
+         * soft-locking the CPU in this loop.  Real CIS areas have
+         * a handful of tuples. */
+        if (++tpl_count > 32 || ptr > start + 0x1000) {
+            printf("CIS scan runaway at ptr 0x%x (base 0x%x) after %u tuples, stopping\n",
+                   ptr, start, tpl_count);
             ret = -__LINE__;
             break;
         }
@@ -2276,13 +2285,24 @@ static int me173x_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *fun
         if (ret)
             break;
 
-        /* 0xff means we're done */
+        /* 0xff means we're done; 0x00 is padding/garbage, not a tuple */
         if (tpl_code == 0xff)
             break;
+        if (tpl_code == 0x00) {
+            printf("CIS scan zero tuple code at ptr 0x%x, stopping\n", ptr - 1);
+            ret = -__LINE__;
+            break;
+        }
 
         ret = me173x_mmc_io_rw_direct(card, 0, 0, ptr++, 0, &tpl_link);
         if (ret)
             break;
+        if (tpl_link == 0) {
+            printf("CIS scan zero-length tuple 0x%02x at ptr 0x%x, stopping\n",
+                   tpl_code, ptr - 2);
+            ret = -__LINE__;
+            break;
+        }
 
         this = malloc(sizeof(*this) + tpl_link);
         if (!this)
@@ -2325,6 +2345,7 @@ static int me173x_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *fun
 
         ptr += tpl_link;
     } while (!ret);
+    }
 
     /*
     * Link in all unknown tuples found in the common CIS so that

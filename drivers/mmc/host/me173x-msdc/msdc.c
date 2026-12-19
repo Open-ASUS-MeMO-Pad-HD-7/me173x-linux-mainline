@@ -928,7 +928,7 @@ u32 msdc_intr_cmd_wait(struct mmc_host *host, u32 intrs)
         spin_unlock_irqrestore(&g_int_lock, flags);
         if (sts)
             break;
-        if (host->id == 3)
+        if (host->id == 3 && (poll & 0x3ff) == 0)
             me173x_sample_din(0);
         if ((poll & 0x3fff) == 0)
             cond_resched(); /* LK poll loop: yield on SMP */
@@ -2578,8 +2578,9 @@ int msdc_tune_cmdrsp(struct mmc_host *host, struct mmc_command *cmd)
 								return MMC_ERR_CMDTUNEFAIL;
 							}
                         result = msdc_send_cmd(host, cmd);
-						if(result == MMC_ERR_TIMEOUT)
-							rsmpl--;
+						/* On send timeout move to the next tuning combination;
+						 * retrying the same edge here spins forever when the
+						 * card does not answer at this clock. */
                         if (result != MMC_ERR_NONE && cmd->opcode != MMC_CMD_STOP_TRANSMISSION){
 							if(cmd->opcode == MMC_CMD_READ_MULTIPLE_BLOCK || cmd->opcode == MMC_CMD_WRITE_MULTIPLE_BLOCK || cmd->opcode == MMC_CMD_READ_SINGLE_BLOCK ||cmd->opcode == MMC_CMD_WRITE_BLOCK)
 								msdc_abort_handler(host,1);

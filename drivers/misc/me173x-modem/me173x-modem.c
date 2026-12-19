@@ -30,6 +30,7 @@
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/slab.h>
+#include <linux/io.h>
 #include <linux/firmware.h>
 #include <linux/kthread.h>
 #include <linux/completion.h>
@@ -488,6 +489,148 @@ static int me173x_stp_send_wmt(struct device *dev, const u8 *payload,
 	return 0;
 }
 
+#define ME173X_GPIO_BASE	0x10005000
+#define ME173X_GPIO_SIZE	0x1000
+
+static void me173x_probe_pins(struct device *dev)
+{
+	void __iomem *gpio;
+	u32 mode, dir, dout, din;
+
+	gpio = ioremap(ME173X_GPIO_BASE, ME173X_GPIO_SIZE);
+	if (!gpio) {
+		dev_info(dev, "gpio ioremap failed\n");
+		return;
+	}
+	/* MTK GPIO layout: MODE 4 bits/pin at 0x000, DIR/DOUT/DIN one
+	 * bit per pin at 0x400/0x800/0xA00.  Pins 69/70 (UART2) share
+	 * mode word 0x20 at shifts 20 and 24.
+	 */
+	mode = readl(gpio + 0x20);
+	dir = readl(gpio + 0x400 + (69 / 32) * 4);
+	dout = readl(gpio + 0x800 + (69 / 32) * 4);
+	din = readl(gpio + 0xa00 + (69 / 32) * 4);
+	dev_info(dev, "GPIO69/70: MODE_0x20=0x%08x (pin69=%u pin70=%u) DIR=0x%08x DOUT=0x%08x DIN=0x%08x\n",
+		 mode, (mode >> 20) & 0xf, (mode >> 24) & 0xf,
+		 dir, dout, din);
+	iounmap(gpio);
+}
+
+#define ME173X_PERI_BASE	0xF0003000
+#define ME173X_PERI_PDN0_CLR	0x0010
+#define ME173X_PERI_PDN0_STA	0x0018
+#define ME173X_UART2_BASE	0x11008000
+#define ME173X_UART2_CLK_BIT	23	/* MT_CG_PERI0_UART1 */
+
+static void me173x_uart_probe(struct device *dev)
+{
+	void __iomem *peri, *gpio, *uart;
+	u32 sta;
+	int got;
+
+	peri = ioremap(ME173X_PERI_BASE, 0x100);
+	if (!peri) {
+		dev_info(dev, "peri ioremap failed\n");
+		return;
+	}
+	sta = readl(peri + ME173X_PERI_PDN0_STA);
+	writel(BIT(ME173X_UART2_CLK_BIT), peri + ME173X_PERI_PDN0_CLR);
+	dev_info(dev, "UART2 clk: STA 0x%08x -> 0x%08x\n", sta,
+		 readl(peri + ME173X_PERI_PDN0_STA));
+	iounmap(peri);
+
+	gpio = ioremap(ME173X_GPIO_BASE, ME173X_GPIO_SIZE);
+	if (!gpio) {
+		dev_info(dev, "gpio ioremap failed\n");
+		return;
+	}
+	/* MT6589 GPIO: MODE 3 bits/pin, 5 pins per VAL_REGS at 0x0C00;
+	 * DIR/PULLEN/PULLSEL/IES/DOUT/DIN are 1 bit/pin, 16 pins per
+	 * VAL_REGS at 0x0000/0x0200/0x0400/0x0100/0x0800/0x0A00.
+	 * Each VAL_REGS has val at +0, set at +4, rst at +8.
+	 * GPIO69 = URXD2, GPIO70 = UTXD2, both mode 1.
+	 */
+#define GP_MODE_OFF(pin)	(0xC00 + ((pin) / 5) * 16)
+#define GP_MODE_SHIFT(pin)	(((pin) % 5) * 3)
+#define GP_WORD_OFF(base, pin)	((base) + ((pin) / 16) * 16)
+#define GP_BIT(pin)		((pin) % 16)
+	writew(7 << GP_MODE_SHIFT(69), gpio + GP_MODE_OFF(69) + 8);
+	writew(1 << GP_MODE_SHIFT(69), gpio + GP_MODE_OFF(69) + 4);
+	writew(7 << GP_MODE_SHIFT(70), gpio + GP_MODE_OFF(70) + 8);
+	writew(1 << GP_MODE_SHIFT(70), gpio + GP_MODE_OFF(70) + 4);
+	/* RX: input, input-enable, pull-up.  TX: output, idle high. */
+	writew(BIT(GP_BIT(69)), gpio + GP_WORD_OFF(0x000, 69) + 8);
+	writew(BIT(GP_BIT(69)), gpio + GP_WORD_OFF(0x100, 69) + 4);
+	writew(BIT(GP_BIT(69)), gpio + GP_WORD_OFF(0x200, 69) + 4);
+	writew(BIT(GP_BIT(69)), gpio + GP_WORD_OFF(0x400, 69) + 4);
+	writew(BIT(GP_BIT(70)), gpio + GP_WORD_OFF(0x000, 70) + 4);
+	writew(BIT(GP_BIT(70)), gpio + GP_WORD_OFF(0x800, 70) + 4);
+	dev_info(dev, "UART2 pins: mode69=%u mode70=%u dir=0x%04x dout=0x%04x\n",
+		 (readw(gpio + GP_MODE_OFF(69)) >> GP_MODE_SHIFT(69)) & 7,
+		 (readw(gpio + GP_MODE_OFF(70)) >> GP_MODE_SHIFT(70)) & 7,
+		 readw(gpio + GP_WORD_OFF(0x000, 69)),
+		 readw(gpio + GP_WORD_OFF(0x800, 69)));
+	iounmap(gpio);
+
+	uart = ioremap(ME173X_UART2_BASE, 0x400);
+	if (!uart) {
+		dev_info(dev, "uart2 ioremap failed\n");
+		return;
+	}
+	dev_info(dev, "UART2 idle: LSR=0x%02x IIR=0x%02x MCR=0x%02x SCR=0x%02x HS=0x%02x\n",
+		 readl(uart + 0x14) & 0xff, readl(uart + 0x08) & 0xff,
+		 readl(uart + 0x10) & 0xff, readl(uart + 0x1c) & 0xff,
+		 readl(uart + 0x24) & 0xff);
+
+	writel(0x07, uart + 0x08);
+	writel(0, uart + 0x04);
+	writel(0x03, uart + 0x10);
+
+	/* Listen at 115200 (divisor 14 from 26 MHz), then at 4 Mbaud
+	 * with the MTK highspeed register (quot 1, 6 samples).
+	 */
+	{
+		int idx, n;
+
+		for (idx = 0; idx < 2; idx++) {
+			if (idx == 0) {
+				writel(0x80, uart + 0x0c);
+				writel(14, uart + 0x00);
+				writel(0, uart + 0x04);
+				writel(0x03, uart + 0x0c);
+				writel(0, uart + 0x24);
+			} else {
+				writel(0x80, uart + 0x0c);
+				writel(1, uart + 0x00);
+				writel(0, uart + 0x04);
+				writel(0x03, uart + 0x0c);
+				writel(0x03, uart + 0x24);
+				writel(5, uart + 0x28);
+				writel(2, uart + 0x2c);
+			}
+			writel(0x07, uart + 0x08);
+			got = 0;
+			for (n = 0; n < 5000 && got < 16; n++) {
+				if (readl(uart + 0x14) & 1) {
+					u8 c = readl(uart + 0x00) & 0xff;
+
+					dev_info(dev,
+						 "UART2 RX[%d]=0x%02x '%c'\n",
+						 got, c,
+						 (c >= 32 && c < 127) ? c : '.');
+					got++;
+				} else {
+					udelay(200);
+				}
+			}
+			dev_info(dev, "UART2 listen@%d done, got=%d\n",
+				 idx ? 4000000 : 115200, got);
+		}
+	}
+	iounmap(uart);
+}
+
+
 static void me173x_dump_card_ids(struct device *dev)
 {
 	u8 ptr[3] = { 0 }, code, len, v[8];
@@ -748,6 +891,8 @@ static int me173x_modem_work(void *data)
 	u32 reg = 0;
 	int i, ret;
 
+	me173x_uart_probe(dev);
+
 	for (i = 0; i < 100 && !me173x_sdio_ready(); i++)
 		msleep(100);
 	if (!me173x_sdio_ready()) {
@@ -759,6 +904,7 @@ static int me173x_modem_work(void *data)
 		goto out;
 
 	me173x_dump_card_ids(dev);
+	me173x_probe_pins(dev);
 	ret = me173x_sdio_enable_func1();
 	if (ret)
 		ret = me173x_enable_func1_raw(dev);

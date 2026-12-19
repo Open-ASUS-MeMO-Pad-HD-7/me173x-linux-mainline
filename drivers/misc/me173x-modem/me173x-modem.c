@@ -27,7 +27,7 @@
 #include <linux/kthread.h>
 #include <linux/completion.h>
 #include <linux/mutex.h>
-#include <linux/signal.h>
+#include <linux/sched/signal.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/soc/mediatek/me173x-sdio.h>

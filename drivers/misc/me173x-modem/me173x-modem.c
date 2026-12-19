@@ -510,15 +510,38 @@ static void me173x_dump_card_ids(struct device *dev)
 	}
 
 	for (n = 0; n < 3; n++) {
-		u8 id[4] = { 0 }, bs[2] = { 0 };
+		u8 id[4] = { 0 }, bs[2] = { 0 }, cp[3] = { 0 };
 
 		for (k = 0; k < 4; k++)
 			me173x_sdio_readb(0, 0x100 * n + k, &id[k]);
 		me173x_sdio_readb(0, 0x100 * n + 0x10, &bs[0]);
 		me173x_sdio_readb(0, 0x100 * n + 0x11, &bs[1]);
-		dev_info(dev, "FBR%u id vendor=0x%04x device=0x%04x blk=0x%04x\n",
+		for (k = 0; k < 3; k++)
+			me173x_sdio_readb(0, 0x100 * n + 0x09 + k, &cp[k]);
+		dev_info(dev, "FBR%u id vendor=0x%04x device=0x%04x blk=0x%04x cis=0x%06x\n",
 			 n, id[0] | (id[1] << 8), id[2] | (id[3] << 8),
-			 bs[0] | (bs[1] << 8));
+			 bs[0] | (bs[1] << 8),
+			 cp[0] | (cp[1] << 8) | (cp[2] << 16));
+		if (n) {
+			unsigned int a = cp[0] | (cp[1] << 8) | (cp[2] << 16);
+			int t;
+
+			for (t = 0; t < 24 && a && a < 0x4000; t++) {
+				u8 c2, l2, d2[8] = { 0 };
+
+				if (me173x_sdio_readb(0, a, &c2))
+					break;
+				if (c2 == 0xff)
+					break;
+				if (me173x_sdio_readb(0, a + 1, &l2))
+					break;
+				for (k = 0; k < min_t(int, l2, 8); k++)
+					me173x_sdio_readb(0, a + 2 + k, &d2[k]);
+				dev_info(dev, "  fn%u CIS @0x%x code=0x%02x len=%u data=%*ph\n",
+					 n, a, c2, l2, min_t(int, l2, 8), d2);
+				a += 2 + l2;
+			}
+		}
 	}
 }
 
@@ -542,7 +565,7 @@ static int me173x_enable_func1_raw(struct device *dev)
 			return ret;
 	}
 
-	for (tries = 0; tries < 20; tries++) {
+	for (tries = 0; tries < 200; tries++) {
 		ret = me173x_sdio_readb(0, 0x03, &ior);
 		if (tries == 0)
 			dev_info(dev, "raw func%u enable: IORx first read=0x%02x ret=%d\n",

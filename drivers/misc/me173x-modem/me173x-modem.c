@@ -26,6 +26,8 @@
 #include <linux/firmware.h>
 #include <linux/kthread.h>
 #include <linux/completion.h>
+#include <linux/mutex.h>
+#include <linux/signal.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/soc/mediatek/me173x-sdio.h>
@@ -71,6 +73,8 @@
 #define ME173X_CHIER_INIT	(BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(7))
 
 static struct task_struct *me173x_modem_task;
+static struct completion me173x_modem_done;
+static DEFINE_MUTEX(me173x_modem_task_lock);
 
 static int me173x_sdio_readl(unsigned int fn, unsigned int addr, u32 *val)
 {
@@ -704,11 +708,15 @@ static int me173x_modem_work(void *data)
 	}
 
 out:
-	return 0;
+	mutex_lock(&me173x_modem_task_lock);
+	me173x_modem_task = NULL;
+	mutex_unlock(&me173x_modem_task_lock);
+	kthread_complete_and_exit(&me173x_modem_done, 0);
 }
 
 static int __init me173x_modem_init(void)
 {
+	init_completion(&me173x_modem_done);
 	me173x_modem_task = kthread_run(me173x_modem_work, NULL,
 					"me173x-modem");
 	if (IS_ERR(me173x_modem_task)) {
@@ -722,18 +730,36 @@ static int __init me173x_modem_init(void)
 
 static void __exit me173x_modem_exit(void)
 {
-	/*
-	 * Stop the worker via kthread_stop(), never via a private
-	 * completion: if the worker dies (e.g. an oops in a helper)
-	 * the kernel still wakes kthread_stop() through the task
-	 * exit completion, whereas a hand-rolled completion would
-	 * wedge rmmod in TASK_UNINTERRUPTIBLE forever.
-	 */
-	if (me173x_modem_task) {
-		kthread_stop(me173x_modem_task);
-		me173x_modem_task = NULL;
-	}
+	struct task_struct *task;
+	unsigned long timeout;
 
+	/*
+	 * Signal the worker (if it is still running) and wait for it
+	 * with a timeout.  The worker NULLs me173x_modem_task under
+	 * the mutex right before kthread_complete_and_exit(), so a
+	 * non-NULL pointer here means the task is still valid to
+	 * signal.  The bounded wait guarantees unload cannot wedge
+	 * forever if the worker died without completing (the failure
+	 * mode that previously hung rmmod in TASK_UNINTERRUPTIBLE).
+	 * kthread_stop() is intentionally not used: the worker is
+	 * one-shot and has normally already exited by unload time,
+	 * and stopping an exited kthread dereferences its freed
+	 * struct kthread.
+	 */
+	mutex_lock(&me173x_modem_task_lock);
+	task = me173x_modem_task;
+	if (task)
+		send_sig(SIGTERM, task, 1);
+	mutex_unlock(&me173x_modem_task_lock);
+
+	timeout = wait_for_completion_timeout(&me173x_modem_done,
+					      msecs_to_jiffies(10000));
+	if (!timeout)
+		pr_warn("me173x-modem: worker did not exit within 10s, unloading anyway\n");
+
+	mutex_lock(&me173x_modem_task_lock);
+	me173x_modem_task = NULL;
+	mutex_unlock(&me173x_modem_task_lock);
 }
 
 module_init(me173x_modem_init);

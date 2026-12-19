@@ -29,15 +29,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/soc/mediatek/me173x-sdio.h>
-#define FEATURE_MMC_SDIO
-#include <platform/mmc_core.h>
 
-static unsigned long card_fn_addr;
-module_param(card_fn_addr, ulong, 0444);
-MODULE_PARM_DESC(card_fn_addr, "address of me173x_mmc_get_card for current-boot CIS workaround");
-static unsigned long kallsyms_addr;
-module_param(kallsyms_addr, ulong, 0444);
-MODULE_PARM_DESC(kallsyms_addr, "address of kallsyms_lookup_name for current-boot helper resolution");
 
 #define ME173X_MODEM_FW_PATCH	"mt6628/mt6628_patch_e2_hdr.bin"
 
@@ -80,122 +72,33 @@ MODULE_PARM_DESC(kallsyms_addr, "address of kallsyms_lookup_name for current-boo
 
 static struct task_struct *me173x_modem_task;
 
-static struct mmc_card *me173x_card;
-static struct sdio_func *me173x_fake_func;
-static int (*me173x_msdc_cmd_fn)(struct mmc_host *, struct mmc_command *);
-static int (*me173x_msdc_pio_write_fn)(struct mmc_host *, u32 *, u32);
-static int (*me173x_msdc_pio_read_fn)(struct mmc_host *, u32 *, u32);
-static void (*me173x_msdc_set_blknum_fn)(struct mmc_host *, u32);
-static void (*me173x_msdc_set_blklen_fn)(struct mmc_host *, u32);
-static void (*me173x_msdc_set_timeout_fn)(struct mmc_host *, u32, u32);
-
-static unsigned long me173x_kresolve(const char *name)
-{
-	unsigned long (*lookup)(const char *) = (void *)(uintptr_t)kallsyms_addr;
-
-	if (!kallsyms_addr)
-		return 0;
-	return lookup(name);
-}
-
-static int me173x_raw_iorw(int write, unsigned fn, unsigned addr,
-			   int incr_addr, u8 *buf, unsigned blocks,
-			   unsigned blksz)
-{
-	struct mmc_host *host;
-	struct mmc_command cmd;
-	unsigned host_blocks = blocks ? blocks : 1;
-	unsigned total = host_blocks * blksz;
-	int block_mode = blocks != 0;
-	int err;
-	u32 count;
-
-	if (!me173x_card || !me173x_card->host ||
-	    !me173x_msdc_cmd_fn || !me173x_msdc_pio_write_fn ||
-	    !me173x_msdc_pio_read_fn || !me173x_msdc_set_blknum_fn ||
-	    !me173x_msdc_set_blklen_fn || !me173x_msdc_set_timeout_fn)
-		return -ENODEV;
-	host = me173x_card->host;
-
-	me173x_msdc_set_blknum_fn(host, host_blocks);
-	me173x_msdc_set_blklen_fn(host, blksz);
-	me173x_msdc_set_timeout_fn(host, 100000000, 0);
-
-	memset(&cmd, 0, sizeof(cmd));
-	cmd.opcode = SD_IO_RW_EXTENDED;
-	cmd.rsptyp = RESP_R5;
-	cmd.retries = 0;
-	cmd.timeout = 100;
-
-	if (block_mode) {
-		count = blocks & 0x1ff;
-	} else {
-		count = (blksz == 512) ? 0 : (blksz & 0x1ff);
-	}
-	cmd.arg = (write ? (1u << 31) : 0) | ((u32)fn << 28) |
-		  (block_mode ? (1u << 27) : 0) |
-		  (incr_addr ? (1u << 26) : 0) |
-		  ((addr & 0x1ffff) << 9) | count;
-
-	err = me173x_msdc_cmd_fn(host, &cmd);
-	if (err)
-		return err;
-	if (cmd.resp[0] & R5_ERROR)
-		return MMC_ERR_FAILED;
-	if (cmd.resp[0] & R5_FUNCTION_NUMBER)
-		return MMC_ERR_INVALID;
-	if (cmd.resp[0] & R5_OUT_OF_RANGE)
-		return MMC_ERR_INVALID;
-
-	if (write)
-		return me173x_msdc_pio_write_fn(host, (u32 *)buf, total);
-	return me173x_msdc_pio_read_fn(host, (u32 *)buf, total);
-}
-
-static int me173x_fifo_rw(int write, unsigned addr, void *buf, unsigned size)
-{
-	u8 *p = buf;
-	unsigned rem = size;
-	int ret;
-
-	if (me173x_card && me173x_card->cccr.multi_block && size > 512) {
-		while (rem >= 512) {
-			unsigned blocks = min_t(unsigned, rem / 512, 511);
-
-			ret = me173x_raw_iorw(write, ME173X_SDIO_FN, addr, 0, p, blocks, 512);
-			if (ret)
-				return ret;
-			p += blocks * 512;
-			rem -= blocks * 512;
-		}
-	}
-	while (rem > 0) {
-		unsigned n = min_t(unsigned, rem, 512);
-
-		ret = me173x_raw_iorw(write, ME173X_SDIO_FN, addr, 0, p, 0, n);
-		if (ret)
-			return ret;
-		p += n;
-		rem -= n;
-	}
-	return 0;
-}
-
 static int me173x_sdio_readl(unsigned int fn, unsigned int addr, u32 *val)
 {
-	u32 v = 0;
-	int ret;
+	u8 b[4];
+	int i, ret;
 
-	ret = me173x_raw_iorw(0, fn, addr, 1, (u8 *)&v, 0, 4);
-	if (ret)
-		return ret;
-	*val = v;
+	for (i = 0; i < 4; i++) {
+		ret = me173x_sdio_readb(fn, addr + i, &b[i]);
+		if (ret)
+			return ret;
+	}
+	*val = (u32)b[0] | ((u32)b[1] << 8) | ((u32)b[2] << 16) |
+	       ((u32)b[3] << 24);
 	return 0;
 }
 
 static int me173x_sdio_writel(unsigned int fn, unsigned int addr, u32 val)
 {
-	return me173x_raw_iorw(1, fn, addr, 1, (u8 *)&val, 0, 4);
+	u8 b[4];
+	int i, ret;
+
+	for (i = 0; i < 4; i++) {
+		b[i] = val >> (8 * i);
+		ret = me173x_sdio_writeb(fn, addr + i, b[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 /* Poll CHISR for RX_DONE; on completion read the packet from CRDR. */
@@ -608,62 +511,9 @@ static int me173x_enable_func1_raw(struct device *dev)
 		return -ETIMEDOUT;
 
 	/* FBR block size 512 for the STP HIF window. */
-	me173x_sdio_writeb(0, SDIO_FBR_BASE(ME173X_SDIO_FN) + SDIO_FBR_BLKSIZE, 0x00);
-	me173x_sdio_writeb(0, SDIO_FBR_BASE(ME173X_SDIO_FN) + SDIO_FBR_BLKSIZE + 1, 0x02);
+	me173x_sdio_writeb(0, 0x100 * ME173X_SDIO_FN + 0x10, 0x00);
+	me173x_sdio_writeb(0, 0x100 * ME173X_SDIO_FN + 0x11, 0x02);
 	return 0;
-}
-
-static int me173x_attach_card_func(struct device *dev)
-{
-	struct mmc_card *(*get_card)(int) = NULL;
-	struct mmc_card *card;
-	struct sdio_func *func;
-
-	if (kallsyms_addr) {
-		get_card = (void *)me173x_kresolve("me173x_mmc_get_card");
-		me173x_msdc_cmd_fn = (void *)me173x_kresolve("msdc_cmd");
-		me173x_msdc_pio_write_fn = (void *)me173x_kresolve("msdc_pio_write");
-		me173x_msdc_pio_read_fn = (void *)me173x_kresolve("msdc_pio_read");
-		me173x_msdc_set_blknum_fn = (void *)me173x_kresolve("msdc_set_blknum");
-		me173x_msdc_set_blklen_fn = (void *)me173x_kresolve("msdc_set_blklen");
-		me173x_msdc_set_timeout_fn = (void *)me173x_kresolve("msdc_set_timeout");
-	}
-	if (!get_card && card_fn_addr)
-		get_card = (void *)(uintptr_t)card_fn_addr;
-	if (!get_card)
-		return -ENODEV;
-	card = get_card(3);
-	if (!card)
-		return -ENODEV;
-	me173x_card = card;
-	if (card->io_func[ME173X_SDIO_FN - 1])
-		return 0;
-
-	func = kzalloc(sizeof(*func), GFP_KERNEL);
-	if (!func)
-		return -ENOMEM;
-	func->card = card;
-	func->num = ME173X_SDIO_FN;
-	func->max_blksize = 512;
-	func->cur_blksize = 512;
-	card->io_func[ME173X_SDIO_FN - 1] = func;
-	me173x_fake_func = func;
-	dev_info(dev, "attached fake sdio_func fn%u at %px for card %px\n",
-		 ME173X_SDIO_FN, func, card);
-	return 0;
-}
-
-static void me173x_set_fifo_block4(struct device *dev)
-{
-	int r0, r1;
-
-	r0 = me173x_sdio_writeb(0, 0x110, 0x02);
-	r1 = me173x_sdio_writeb(0, 0x111, 0x00);
-	if (me173x_fake_func) {
-		me173x_fake_func->cur_blksize = 2;
-		me173x_fake_func->max_blksize = 3;
-	}
-	dev_info(dev, "FBR1 block size -> 2 ret=%d/%d\n", r0, r1);
 }
 
 static int me173x_dump_cccr(struct device *dev)
@@ -678,7 +528,7 @@ static int me173x_dump_cccr(struct device *dev)
 			return ret;
 	}
 	for (i = 0; i < 0x10; i++) {
-		ret = me173x_sdio_readb(0, SDIO_FBR_BASE(ME173X_SDIO_FN) + i, &v);
+		ret = me173x_sdio_readb(0, 0x100 * ME173X_SDIO_FN + i, &v);
 		dev_info(dev, "FBR%u[0x%02x]=0x%02x err=%d\n",
 			 ME173X_SDIO_FN, i, v, ret);
 		if (ret)
@@ -723,7 +573,7 @@ static int me173x_stp_exchange(struct device *dev, const char *tag,
 	me173x_sdio_readl(ME173X_SDIO_FN, ME173X_HIF_CHISR, &chisr);
 	dev_info(dev, "%s pre-TX CHISR=0x%08x\n", tag, chisr);
 
-	ret = me173x_fifo_rw(1, ME173X_HIF_CTDR, pkt, xfer_len);
+	ret = me173x_sdio_write_fifo(ME173X_SDIO_FN, ME173X_HIF_CTDR, pkt, xfer_len);
 	dev_info(dev, "%s TX %u bytes (hif_len=%u, stp_len=%u, payload=%u) ret=%d\n",
 		 tag, xfer_len, hif_len, stp_len, len, ret);
 	if (ret)
@@ -756,7 +606,7 @@ static int me173x_stp_exchange(struct device *dev, const char *tag,
 			rx_xfer = round_up(rx_xfer, 512);
 		rxbuf = kzalloc(rx_xfer, GFP_KERNEL);
 		if (rxbuf) {
-			ret = me173x_fifo_rw(0, ME173X_HIF_CRDR, rxbuf, rx_xfer);
+			ret = me173x_sdio_read_fifo(ME173X_SDIO_FN, ME173X_HIF_CRDR, rxbuf, rx_xfer);
 			dev_info(dev, "%s RX %u bytes ret=%d: %*ph\n",
 				 tag, rx_len, ret,
 				 (int)min_t(unsigned int, rx_len, 32), rxbuf);
@@ -808,12 +658,13 @@ static int me173x_modem_work(void *data)
 		dev_err(dev, "MT6628 card not enumerated, giving up\n");
 		goto out;
 	}
-	me173x_attach_card_func(dev);
 
 	if (kthread_should_stop())
 		goto out;
 
-	ret = me173x_enable_func1_raw(dev);
+	ret = me173x_sdio_enable_func1();
+	if (ret)
+		ret = me173x_enable_func1_raw(dev);
 	dev_info(dev, "enable fn%u ret=%d\n", ME173X_SDIO_FN, ret);
 	if (ret)
 		goto out;
@@ -882,13 +733,7 @@ static void __exit me173x_modem_exit(void)
 		kthread_stop(me173x_modem_task);
 		me173x_modem_task = NULL;
 	}
-	if (me173x_fake_func) {
-		struct mmc_card *card = me173x_fake_func->card;
-		if (card && card->io_func[ME173X_SDIO_FN - 1] == me173x_fake_func)
-			card->io_func[ME173X_SDIO_FN - 1] = NULL;
-		kfree(me173x_fake_func);
-		me173x_fake_func = NULL;
-	}
+
 }
 
 module_init(me173x_modem_init);

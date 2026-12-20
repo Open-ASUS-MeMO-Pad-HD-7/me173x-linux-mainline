@@ -889,56 +889,59 @@ MODULE_PARM_DESC(combo_pmu, "Drive the MT6628 PMU enable GPIO (176) to this leve
 static void me173x_combo_reset(struct device *dev)
 {
 	void __iomem *gpio;
-	unsigned int m_off = 0xC00 + (225 / 5) * 16;
-	unsigned int m_sh = (225 % 5) * 3;
-	unsigned int w_off = 0x000 + (225 / 16) * 16;
-	unsigned int bit = 225 % 16;
-	unsigned int pw_off = 0x000 + (176 / 16) * 16;
-	unsigned int pw_bit = 176 % 16;
-	unsigned int pm_off = 0xC00 + (176 / 5) * 16;
-	unsigned int pm_sh = (176 % 5) * 3;
 
 	gpio = ioremap(ME173X_GPIO_BASE, ME173X_GPIO_SIZE);
 	if (!gpio) {
 		dev_info(dev, "combo reset: gpio ioremap failed\n");
 		return;
 	}
-	dev_info(dev, "combo pins: RST225 mode=%u dir=%u dout=%u din=%u | PMU176 mode=%u dir=%u dout=%u din=%u\n",
-		 (readw(gpio + m_off) >> m_sh) & 7,
-		 (readw(gpio + w_off) >> bit) & 1,
-		 (readw(gpio + 0x800 + w_off - 0x000) >> bit) & 1,
-		 (readw(gpio + 0xa00 + w_off - 0x000) >> bit) & 1,
-		 (readw(gpio + pm_off) >> pm_sh) & 7,
-		 (readw(gpio + pw_off) >> pw_bit) & 1,
-		 (readw(gpio + 0x800 + pw_off) >> pw_bit) & 1,
-		 (readw(gpio + 0xa00 + pw_off) >> pw_bit) & 1);
+#define CR_MODE_OFF(pin)	(0xC00 + ((pin) / 5) * 16)
+#define CR_MODE_SHIFT(pin)	(((pin) % 5) * 3)
+#define CR_WORD_OFF(pin)	(((pin) / 16) * 16)
+#define CR_BIT(pin)		((pin) % 16)
+#define CR_GPIO_OUT(pin)	do { \
+		writew(7 << CR_MODE_SHIFT(pin), gpio + CR_MODE_OFF(pin) + 8); \
+		writew(0, gpio + CR_MODE_OFF(pin) + 4); \
+		writew(BIT(CR_BIT(pin)), gpio + CR_WORD_OFF(pin) + 4); \
+	} while (0)
+#define CR_SET(pin)	writew(BIT(CR_BIT(pin)), gpio + 0x800 + CR_WORD_OFF(pin) + 4)
+#define CR_CLR(pin)	writew(BIT(CR_BIT(pin)), gpio + 0x800 + CR_WORD_OFF(pin) + 8)
 
-	/* GPIO mode, output, high, then a 20 ms low pulse. */
-	writew(7 << m_sh, gpio + m_off + 8);
-	writew(0, gpio + m_off + 4);
-	writew(BIT(bit), gpio + w_off + 4);
-	writew(BIT(bit), gpio + 0x800 + w_off - 0x000 + 4);
-	mdelay(5);
-	writew(BIT(bit), gpio + w_off + 8);
+	/* Vendor mtk_wcn_cmb_hw_rst(): PMU low + RST low (off time),
+	 * PMU high (rst time), RST high (on time).  PMU_EN exists on
+	 * both GPIO176 and GPIO174 on this board; drive both.
+	 */
+	CR_GPIO_OUT(225);
+	CR_GPIO_OUT(176);
+	CR_GPIO_OUT(174);
+	dev_info(dev, "combo hw_rst: PMU176/174+RST225 low\n");
+	CR_CLR(176);
+	CR_CLR(174);
+	CR_CLR(225);
 	mdelay(20);
-	writew(BIT(bit), gpio + w_off + 4);
+	CR_SET(176);
+	CR_SET(174);
+	mdelay(30);
+	CR_SET(225);
 	mdelay(50);
-	dev_info(dev, "combo reset pulsed, RST dout now=%u\n",
-		 (readw(gpio + 0x800 + w_off - 0x000) >> bit) & 1);
+	dev_info(dev, "combo hw_rst done, RST dout=%u PMU176 dout=%u\n",
+		 (readw(gpio + 0x800 + CR_WORD_OFF(225)) >> CR_BIT(225)) & 1,
+		 (readw(gpio + 0x800 + CR_WORD_OFF(176)) >> CR_BIT(176)) & 1);
 	if (combo_pmu >= 0) {
-		writew(7 << pm_sh, gpio + pm_off + 8);
-		writew(0, gpio + pm_off + 4);
-		writew(BIT(pw_bit), gpio + pw_off + 4);
 		if (combo_pmu)
-			writew(BIT(pw_bit), gpio + 0x800 + pw_off - 0x000 + 4);
+			CR_SET(176);
 		else
-			writew(BIT(pw_bit), gpio + 0x800 + pw_off - 0x000 + 8);
-		mdelay(20);
-		dev_info(dev, "combo PMU176 driven to %d, dout now=%u\n",
-			 combo_pmu,
-			 (readw(gpio + 0x800 + pw_off - 0x000) >> pw_bit) & 1);
+			CR_CLR(176);
+		dev_info(dev, "combo PMU176 driven to %d\n", combo_pmu);
 	}
 	iounmap(gpio);
+#undef CR_GPIO_OUT
+#undef CR_SET
+#undef CR_CLR
+#undef CR_MODE_OFF
+#undef CR_MODE_SHIFT
+#undef CR_WORD_OFF
+#undef CR_BIT
 }
 
 static void me173x_uart_probe(struct device *dev)

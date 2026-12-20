@@ -766,6 +766,14 @@ static int me173x_uart_patch_download(struct device *dev,
 	};
 	static const u8 reset_cmd[] = { 0x01, 0x07, 0x01, 0x00, 0x04 };
 	static const u8 reset_evt[] = { 0x02, 0x07, 0x01, 0x00, 0x00 };
+	static const u8 set_stp_cmd[] = {
+		0x01, 0x04, 0x05, 0x00, 0x03, 0xDF, 0x0E, 0x68, 0x01,
+	};
+	static const u8 set_stp_evt[] = { 0x02, 0x04, 0x02, 0x00, 0x00, 0x03 };
+	static const u8 query_stp_cmd[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
+	static const u8 query_stp_evt_uart[] = {
+		0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0xDF, 0x0E, 0x68, 0x01,
+	};
 	struct me173x_uart_stp st = { .uart = uart, .seq = 0, .ack = 0 };
 	unsigned int pi;
 	int ret;
@@ -870,7 +878,46 @@ out_fw:
 	if (ret < 0)
 		return ret;
 	dev_info(dev, "UART patch: chip reset done, firmware running\n");
-	/* keep seq/ack state in st for later stages via static storage */
+
+	/* Firmware STP state starts fresh after reset.  Confirm the
+	 * 115200 link, switch to 4000000 baud, then set STP UART mode
+	 * (vendor init_table_4/5).
+	 */
+	st.seq = 0;
+	st.ack = 0;
+	ret = me173x_uart_wmt_xchg(dev, &st, query_baud_cmd,
+				   sizeof(query_baud_cmd),
+				   query_baud_evt_115200,
+				   sizeof(query_baud_evt_115200), 2000);
+	if (ret < 0)
+		return ret;
+	ret = me173x_uart_wmt_xchg(dev, &st, set_baud_cmd,
+				   sizeof(set_baud_cmd),
+				   set_baud_evt, sizeof(set_baud_evt), 2000);
+	if (ret < 0)
+		return ret;
+	me173x_uart_set_baud(uart, 4000000);
+	mdelay(50);
+	ret = me173x_uart_wmt_xchg(dev, &st, query_baud_cmd,
+				   sizeof(query_baud_cmd),
+				   query_baud_evt_4m,
+				   sizeof(query_baud_evt_4m), 2000);
+	if (ret < 0)
+		return ret;
+	dev_info(dev, "UART patch: baud 4000000 confirmed\n");
+
+	ret = me173x_uart_wmt_xchg(dev, &st, set_stp_cmd,
+				   sizeof(set_stp_cmd),
+				   set_stp_evt, sizeof(set_stp_evt), 2000);
+	if (ret < 0)
+		return ret;
+	ret = me173x_uart_wmt_xchg(dev, &st, query_stp_cmd,
+				   sizeof(query_stp_cmd),
+				   query_stp_evt_uart,
+				   sizeof(query_stp_evt_uart), 2000);
+	if (ret < 0)
+		return ret;
+	dev_info(dev, "UART patch: STP UART mode set, chip ready\n");
 	return 0;
 }
 

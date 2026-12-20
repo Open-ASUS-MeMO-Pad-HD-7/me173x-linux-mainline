@@ -900,6 +900,40 @@ int msdc_abort_handler(struct mmc_host *host, int abort_card)
 	return 0;
 }
 
+/*
+ * A failed DMA/PIO transfer can leave SDCBUSY set forever: the
+ * abort path above drains the FIFO and stops the card, but the
+ * controller FSM never completes the transfer, so every following
+ * command times out in msdc_send_cmd waiting for !SDC_IS_BUSY.
+ * Reset the controller and restore the configuration registers
+ * and clock/bus setup that the reset wipes.
+ */
+static void msdc_host_reset_recover(struct mmc_host *host)
+{
+	u32 base = host->base;
+	u32 sdc_cfg = MSDC_READ32(SDC_CFG);
+	u32 iocon = MSDC_READ32(MSDC_IOCON);
+	u32 pad_tune = MSDC_READ32(MSDC_PAD_TUNE);
+	u32 rddly0 = MSDC_READ32(MSDC_DAT_RDDLY0);
+	u32 rddly1 = MSDC_READ32(MSDC_DAT_RDDLY1);
+	int ddr = (host->card && mmc_card_ddr(host->card)) ? 1 : 0;
+	u32 sclk = host->sclk ? host->sclk : 260000;
+
+	printf("[SD%d] SDCBUSY stuck, resetting controller and restoring config\n",
+	       host->id);
+	MSDC_RESET();
+	MSDC_WRITE32(SDC_CFG, sdc_cfg);
+	MSDC_WRITE32(MSDC_IOCON, iocon);
+	MSDC_WRITE32(MSDC_PAD_TUNE, pad_tune);
+	MSDC_WRITE32(MSDC_DAT_RDDLY0, rddly0);
+	MSDC_WRITE32(MSDC_DAT_RDDLY1, rddly1);
+	msdc_config_clock(host, ddr, sclk);
+	msdc_config_bus(host, HOST_BUS_WIDTH_8);
+	msdc_set_timeout(host, 100000000, 0);
+	MSDC_CLR_FIFO();
+	MSDC_CLR_INT();
+}
+
 u32 msdc_intr_wait(struct mmc_host *host, u32 intrs)
 {
     // UEFI runs this driver without an MSDC interrupt; poll the controller.
@@ -1853,9 +1887,13 @@ done:
      * transfers and returns NULL. */
     msdc_reset_gpd(host);
     if (derr != MMC_ERR_NONE) {
+        u32 base = host->base;
+
         printf("[SD%d] <CMD%d> DMA data error (%d)\n", host->id, cmd->opcode, derr);
 		if(msdc_abort_handler(host, 1))
 			printf("[SD%d] abort failed\n",host->id);
+		if (SDC_IS_BUSY())
+			msdc_host_reset_recover(host);
     }
 
     return err;
@@ -2157,6 +2195,8 @@ done:
         msdc_config_clock(host, (host->card && mmc_card_ddr(host->card)) ? 1 : 0, host->sclk); /* keep DDR mode */
         msdc_config_bus(host, HOST_BUS_WIDTH_8);
         msdc_set_timeout(host, 100000000, 0);
+        if (SDC_IS_BUSY())
+            msdc_host_reset_recover(host);
     }
     return (derr == MMC_ERR_NONE) ? err : derr;
 }
@@ -2219,6 +2259,8 @@ done:
         msdc_config_clock(host, (host->card && mmc_card_ddr(host->card)) ? 1 : 0, host->sclk); /* keep DDR mode */
         msdc_config_bus(host, HOST_BUS_WIDTH_8);
         msdc_set_timeout(host, 100000000, 0);
+        if (SDC_IS_BUSY())
+            msdc_host_reset_recover(host);
     }
     return (derr == MMC_ERR_NONE) ? err : derr;
 }

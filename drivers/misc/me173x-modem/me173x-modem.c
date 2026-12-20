@@ -752,6 +752,9 @@ static int ack_auto;
 static int ack_sweep;
 static int force_seq = -1;
 
+/* Vendor mand TX framing: header without seq/ack/checksum, zero CRC. */
+static int stp_mand;
+
 static int stp_debug;
 module_param(stp_debug, int, 0644);
 MODULE_PARM_DESC(stp_debug, "Log every STP frame with seq/ack");
@@ -925,6 +928,21 @@ static int me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
 		return -ENODEV;
 	if (len > ME173X_STP_MAX_FRAME)
 		return -EINVAL;
+	if (stp_mand) {
+		u8 h[4];
+
+		h[0] = 0x80;			/* seq 0, ack 0 */
+		h[1] = (type << 4) | ((len >> 8) & 0x0f);
+		h[2] = len & 0xff;
+		h[3] = 0;
+		mutex_lock(&g_stp_tx_lock);
+		me173x_stp_write(st->uart, h, sizeof(h));
+		me173x_stp_write(st->uart, payload, len);
+		me173x_uart_putc(st->uart, 0);
+		me173x_uart_putc(st->uart, 0);
+		mutex_unlock(&g_stp_tx_lock);
+		return len;
+	}
 	left = wait_event_interruptible_timeout(st->tx_wait,
 			me173x_stp_tx_avail(st), msecs_to_jiffies(1000));
 	if (left <= 0) {
@@ -1519,6 +1537,9 @@ static void me173x_stp_inband_reset(void)
 
 module_param(ack_auto, int, 0644);
 MODULE_PARM_DESC(ack_auto, "Ack raw chip frames with a running sequence guess");
+
+module_param(stp_mand, int, 0644);
+MODULE_PARM_DESC(stp_mand, "Send STP frames in the vendor mand framing (no seq/ack/checksum/CRC)");
 
 module_param(ack_sweep, int, 0644);
 MODULE_PARM_DESC(ack_sweep, "Ack raw chip frames with all 8 sequence values");
@@ -2196,31 +2217,28 @@ static void me173x_combo_reset(struct device *dev)
 #define CR_CLR(pin)	writew(BIT(CR_BIT(pin)), gpio + 0x800 + CR_WORD_OFF(pin) + 8)
 
 	/* Vendor mtk_wcn_cmb_hw_rst(): PMU low + RST low (off time),
-	 * PMU high (rst time), RST high (on time).  PMU_EN exists on
-	 * both GPIO176 and GPIO174 on this board; drive both.
+	 * PMU high (rst time), RST high (on time).  The ME173X DCT
+	 * assigns COMBO_PMU_EN to GPIO174 and COMBO_RST to GPIO225.
 	 */
 	CR_GPIO_OUT(225);
-	CR_GPIO_OUT(176);
 	CR_GPIO_OUT(174);
-	me173x_log("combo hw_rst: PMU176/174+RST225 low\n");
-	CR_CLR(176);
+	me173x_log("combo hw_rst: PMU174+RST225 low\n");
 	CR_CLR(174);
 	CR_CLR(225);
 	mdelay(combo_off_ms > 0 ? combo_off_ms : 20);
-	CR_SET(176);
 	CR_SET(174);
 	mdelay(30);
 	CR_SET(225);
 	mdelay(50);
-	me173x_log("combo hw_rst done, RST dout=%u PMU176 dout=%u\n",
+	me173x_log("combo hw_rst done, RST dout=%u PMU174 dout=%u\n",
 		 (readw(gpio + 0x800 + CR_WORD_OFF(225)) >> CR_BIT(225)) & 1,
-		 (readw(gpio + 0x800 + CR_WORD_OFF(176)) >> CR_BIT(176)) & 1);
+		 (readw(gpio + 0x800 + CR_WORD_OFF(174)) >> CR_BIT(174)) & 1);
 	if (combo_pmu >= 0) {
 		if (combo_pmu)
-			CR_SET(176);
+			CR_SET(174);
 		else
-			CR_CLR(176);
-		me173x_log("combo PMU176 driven to %d\n", combo_pmu);
+			CR_CLR(174);
+		me173x_log("combo PMU174 driven to %d\n", combo_pmu);
 	}
 	iounmap(gpio);
 #undef CR_GPIO_OUT
@@ -2261,28 +2279,29 @@ static void me173x_uart_probe(struct device *dev)
 	 * DIR/PULLEN/PULLSEL/IES/DOUT/DIN are 1 bit/pin, 16 pins per
 	 * VAL_REGS at 0x0000/0x0200/0x0400/0x0100/0x0800/0x0A00.
 	 * Each VAL_REGS has val at +0, set at +4, rst at +8.
-	 * GPIO69 = URXD2, GPIO70 = UTXD2, both mode 1.
+	 * The MT6628 combo UART is UART3: GPIO219 = URXD3,
+	 * GPIO220 = UTXD3, both mode 1 (per the stock DCT).
 	 */
 #define GP_MODE_OFF(pin)	(0xC00 + ((pin) / 5) * 16)
 #define GP_MODE_SHIFT(pin)	(((pin) % 5) * 3)
 #define GP_WORD_OFF(base, pin)	((base) + ((pin) / 16) * 16)
 #define GP_BIT(pin)		((pin) % 16)
-	writew(7 << GP_MODE_SHIFT(69), gpio + GP_MODE_OFF(69) + 8);
-	writew(1 << GP_MODE_SHIFT(69), gpio + GP_MODE_OFF(69) + 4);
-	writew(7 << GP_MODE_SHIFT(70), gpio + GP_MODE_OFF(70) + 8);
-	writew(1 << GP_MODE_SHIFT(70), gpio + GP_MODE_OFF(70) + 4);
+	writew(7 << GP_MODE_SHIFT(219), gpio + GP_MODE_OFF(219) + 8);
+	writew(1 << GP_MODE_SHIFT(219), gpio + GP_MODE_OFF(219) + 4);
+	writew(7 << GP_MODE_SHIFT(220), gpio + GP_MODE_OFF(220) + 8);
+	writew(1 << GP_MODE_SHIFT(220), gpio + GP_MODE_OFF(220) + 4);
 	/* RX: input, input-enable, pull-up.  TX: output, idle high. */
-	writew(BIT(GP_BIT(69)), gpio + GP_WORD_OFF(0x000, 69) + 8);
-	writew(BIT(GP_BIT(69)), gpio + GP_WORD_OFF(0x100, 69) + 4);
-	writew(BIT(GP_BIT(69)), gpio + GP_WORD_OFF(0x200, 69) + 4);
-	writew(BIT(GP_BIT(69)), gpio + GP_WORD_OFF(0x400, 69) + 4);
-	writew(BIT(GP_BIT(70)), gpio + GP_WORD_OFF(0x000, 70) + 4);
-	writew(BIT(GP_BIT(70)), gpio + GP_WORD_OFF(0x800, 70) + 4);
-	me173x_log("UART2 pins: mode69=%u mode70=%u dir=0x%04x dout=0x%04x\n",
-		 (readw(gpio + GP_MODE_OFF(69)) >> GP_MODE_SHIFT(69)) & 7,
-		 (readw(gpio + GP_MODE_OFF(70)) >> GP_MODE_SHIFT(70)) & 7,
-		 readw(gpio + GP_WORD_OFF(0x000, 69)),
-		 readw(gpio + GP_WORD_OFF(0x800, 69)));
+	writew(BIT(GP_BIT(219)), gpio + GP_WORD_OFF(0x000, 219) + 8);
+	writew(BIT(GP_BIT(219)), gpio + GP_WORD_OFF(0x100, 219) + 4);
+	writew(BIT(GP_BIT(219)), gpio + GP_WORD_OFF(0x200, 219) + 4);
+	writew(BIT(GP_BIT(219)), gpio + GP_WORD_OFF(0x400, 219) + 4);
+	writew(BIT(GP_BIT(220)), gpio + GP_WORD_OFF(0x000, 220) + 4);
+	writew(BIT(GP_BIT(220)), gpio + GP_WORD_OFF(0x800, 220) + 4);
+	me173x_log("UART3 pins: mode219=%u mode220=%u dir=0x%04x dout=0x%04x\n",
+		 (readw(gpio + GP_MODE_OFF(219)) >> GP_MODE_SHIFT(219)) & 7,
+		 (readw(gpio + GP_MODE_OFF(220)) >> GP_MODE_SHIFT(220)) & 7,
+		 readw(gpio + GP_WORD_OFF(0x000, 219)),
+		 readw(gpio + GP_WORD_OFF(0x800, 219)));
 	iounmap(gpio);
 	}
 

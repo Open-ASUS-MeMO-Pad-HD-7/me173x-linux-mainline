@@ -919,20 +919,6 @@ out_fw:
 				 type, l2, (int)min_t(int, l2, 64), payload);
 		}
 	}
-	ret = me173x_uart_wmt_xchg(dev, &st, set_stp_cmd,
-				   sizeof(set_stp_cmd),
-				   set_stp_evt, sizeof(set_stp_evt), 2000);
-	if (ret < 0)
-		return ret;
-	dev_info(dev, "UART patch: STP mode set at 115200\n");
-
-	/* QUERY_BAUD is not answered by this firmware in any state
-	 * (also true of the ROM), so skip it: SET_BAUD's own EVT at
-	 * 115200 confirms the switch, then verify at 4000000 with
-	 * QUERY_STP.  The STP mode switch resets seq state.
-	 */
-	st.seq = 0;
-	st.ack = 0;
 	ret = me173x_uart_wmt_xchg(dev, &st, set_baud_cmd,
 				   sizeof(set_baud_cmd),
 				   set_baud_evt, sizeof(set_baud_evt), 2000);
@@ -941,6 +927,14 @@ out_fw:
 	me173x_uart_set_baud(uart, 4000000);
 	mdelay(50);
 	dev_info(dev, "UART patch: baud switched to 4000000\n");
+
+	ret = me173x_uart_wmt_xchg(dev, &st, set_stp_cmd,
+				   sizeof(set_stp_cmd),
+				   set_stp_evt, sizeof(set_stp_evt), 2000);
+	if (ret < 0)
+		return ret;
+	dev_info(dev, "UART patch: STP mode set\n");
+
 
 	ret = me173x_uart_wmt_xchg(dev, &st, query_stp_cmd,
 				   sizeof(query_stp_cmd),

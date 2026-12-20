@@ -1641,15 +1641,17 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 	struct hci_dev *hdev;
 	int ret;
 
+	dev_info(&pdev->dev, "BT probe start\n");
 	ret = me173x_wmt_func_ctrl(ME173X_WMT_DRV_BT, true);
-	if (ret) {
-		dev_err(&pdev->dev, "BT func on failed %d\n", ret);
+	dev_info(&pdev->dev, "BT func on ret=%d\n", ret);
+	if (ret)
 		return ret;
-	}
 
 	hdev = hci_alloc_dev();
-	if (!hdev)
+	if (!hdev) {
+		dev_err(&pdev->dev, "hci_alloc_dev failed\n");
 		return -ENOMEM;
+	}
 	hdev->bus = 0;
 	hdev->open = me173x_bt_open;
 	hdev->close = me173x_bt_close;
@@ -1659,6 +1661,7 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 	memcpy(hdev->public_addr.b, bdaddr, sizeof(bdaddr));
 
 	ret = hci_register_dev(hdev);
+	dev_info(&pdev->dev, "hci_register_dev ret=%d\n", ret);
 	if (ret) {
 		hci_free_dev(hdev);
 		return ret;
@@ -1690,6 +1693,7 @@ static int me173x_pci_probe(struct pci_dev *pdev,
 	 * stay unbound for now.
 	 * TODO(nvram): BT address / WiFi MAC come from chip NVRAM.
 	 */
+	dev_info(&pdev->dev, "PCI probe device=0x%04x\n", id->device);
 	switch (id->device) {
 	case 0x0002:
 		return me173x_bt_probe_pci(pdev);

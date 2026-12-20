@@ -1863,35 +1863,38 @@ static const u8 me173x_bt_mac_fallback[6] = { 0x00, 0x00, 0x46, 0xbb, 0xff, 0x01
 static const u8 me173x_wifi_mac_fallback[6] = { 0x00, 0x00, 0x46, 0xee, 0xaa, 0x02 };
 static u8 me173x_wifi_mac[6];
 
-/* Locate the WiFi/BT MAC pair.  The NVRAM container is not decoded
- * yet, but on the reference image (stock libnvram output) the two
- * items are stored back to back: the 512-byte WiFi config (MAC at
- * +4, two trailer bytes) followed by the 32-byte BT_ADDR record
- * whose address is the WiFi address + 1.  Requiring the pair makes
- * the match unique in the 5 MiB image.
+/* NVRAM item layout inside the data block (addresses verified against
+ * the stock libnvram decode on the reference image):
+ *
+ *   block+0x000  WIFI          (514)   WiFi MAC at +4
+ *   block+0x202  BT_Addr       (32)    BT MAC at +0
+ *   block+0x222  WIFI_CUSTOM   (6)
+ *   block+0x228  HWMON_ACC     (14)
+ *   block+0x236  FILE_VER     (3256)   starts with "NVRAM_VER_INFO"
+ *   block+0xEEE  AUXADC        (78)
+ *   block+0xF3C  CAMERA_SHADING (1536000)
+ *
+ * The block start is derived from the FILE_VER anchor, so the values
+ * are found by address rather than by scanning for MAC-like bytes.
  */
-static int me173x_nvram_find_mac_pair(u8 bt[6], u8 wifi[6])
+#define ME173X_NVRAM_FILEVER_OFF	0x236
+#define ME173X_NVRAM_WIFI_MAC_OFF	0x004
+#define ME173X_NVRAM_BT_MAC_OFF		0x202
+
+static int me173x_nvram_find_block(unsigned int *block)
 {
-	static const u8 zero[6];
-	static const u8 ff[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
-	size_t k;
+	static const char marker[] = "NVRAM_VER_INFO";
+	unsigned int i, limit;
 
-	if (!g_nvram_buf)
+	if (!g_nvram_buf || g_nvram_len < sizeof(marker))
 		return -ENODATA;
-	for (k = 0; k + 520 <= g_nvram_len; k++) {
-		const u8 *w = g_nvram_buf + k + 4;
-		const u8 *b = g_nvram_buf + k + 514;
-
-		if (w[0] & 1)		/* multicast */
+	limit = g_nvram_len - sizeof(marker);
+	for (i = 0; i <= limit; i++) {
+		if (memcmp(g_nvram_buf + i, marker, sizeof(marker) - 1))
 			continue;
-		if (w[0] == 0 && w[1] == 0)
-			continue;
-		if (!memcmp(w, zero, 6) || !memcmp(w, ff, 6))
-			continue;
-		if (memcmp(b, w, 5) || b[5] != (u8)(w[5] - 1))
-			continue;
-		memcpy(wifi, w, 6);
-		memcpy(bt, b, 6);
+		if (i < ME173X_NVRAM_FILEVER_OFF)
+			return -ENOENT;
+		*block = i - ME173X_NVRAM_FILEVER_OFF;
 		return 0;
 	}
 	return -ENOENT;
@@ -1899,11 +1902,24 @@ static int me173x_nvram_find_mac_pair(u8 bt[6], u8 wifi[6])
 
 static void me173x_nvram_get_mac(bool bt, u8 out[6])
 {
-	u8 bt_mac[6], wifi_mac[6];
+	static const u8 zero[6], ff[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	unsigned int block, off = bt ? ME173X_NVRAM_BT_MAC_OFF :
+				       ME173X_NVRAM_WIFI_MAC_OFF;
+	u8 mac[6];
 
-	if (me173x_nvram_find_mac_pair(bt_mac, wifi_mac) == 0) {
-		memcpy(out, bt ? bt_mac : wifi_mac, 6);
-		return;
+	if (!me173x_nvram_find_block(&block) &&
+	    block + off + 6 <= g_nvram_len) {
+		memcpy(mac, g_nvram_buf + block + off, 6);
+		if (!(mac[0] & 1) && !(mac[0] == 0 && mac[1] == 0) &&
+		    memcmp(mac, zero, 6) && memcmp(mac, ff, 6)) {
+			memcpy(out, mac, 6);
+			return;
+		}
+		me173x_log("NVRAM %s MAC invalid %pM, using fallback\n",
+			   bt ? "BT" : "WiFi", mac);
+	} else {
+		me173x_log("NVRAM block not found for %s MAC, using fallback\n",
+			   bt ? "BT" : "WiFi");
 	}
 	memcpy(out, bt ? me173x_bt_mac_fallback : me173x_wifi_mac_fallback,
 	       sizeof(me173x_bt_mac_fallback));

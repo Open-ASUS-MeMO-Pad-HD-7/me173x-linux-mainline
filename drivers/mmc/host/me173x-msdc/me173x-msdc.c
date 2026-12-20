@@ -233,7 +233,8 @@ struct pmt_entry {
 } __packed;
 
 static int me173x_msdc_read_pmt(struct mmc_host *host, u32 *data_start,
-				u32 *data_sectors)
+				u32 *data_sectors, u32 *nvram_start,
+				u32 *nvram_sectors)
 {
 	u8 *buf;
 	u64 user_base;
@@ -300,6 +301,10 @@ static int me173x_msdc_read_pmt(struct mmc_host *host, u32 *data_start,
 			*data_start = (u32)(actual / 512);
 			*data_sectors = (u32)(e->size / 512);
 		}
+		if (!strncmp(e->name, "__NODL_NVRAM", 12)) {
+			*nvram_start = (u32)(actual / 512);
+			*nvram_sectors = (u32)(e->size / 512);
+		}
 	}
 	kfree(buf);
 
@@ -328,6 +333,9 @@ struct me173x_msdc_dev {
 	struct gendisk *disk;
 	struct blk_mq_tag_set tag_set;
 	u32 data_start;		/* first sector of PMT USRDATA on the card */
+	u32 data_sectors;	/* USRDATA size in sectors */
+	u32 nvram_start;	/* first sector of PMT NVRAM on the card */
+	u32 nvram_sectors;	/* NVRAM size in sectors */
 	u8 *bounce;
 	dma_addr_t bounce_phys;
 	struct mutex lock;	/* serialises host + bounce buffer access */
@@ -360,26 +368,52 @@ static blk_status_t me173x_msdc_queue_rq(struct blk_mq_hw_ctx *hctx,
 				unsigned int chunk = min_t(unsigned int, len,
 							   ME173X_MSDC_BOUNCE_SIZE);
 				u32 nblks = chunk / 512;
+				u32 abs_sector;
 				int err;
 
-				/* blk_read/write take u32 sectors: never
-				 * let data_start + sector wrap on huge cards.
-				 */
-				if ((u64)dev->data_start + sector > U32_MAX) {
-					status = BLK_STS_IOERR;
-					break;
-				}
 				if (!nblks)
 					break;
+				if (dev->nvram_sectors &&
+				    sector < dev->data_sectors &&
+				    sector + nblks > dev->data_sectors)
+					nblks = dev->data_sectors - sector;
+				if (sector >= dev->data_sectors) {
+					u64 off = sector - dev->data_sectors;
+
+					/* NVRAM window: read only.  A write
+					 * here could destroy the factory
+					 * calibration/MAC data.
+					 */
+					if (!dev->nvram_sectors ||
+					    off >= dev->nvram_sectors ||
+					    rq_data_dir(rq) == WRITE) {
+						if (rq_data_dir(rq) == WRITE)
+							pr_err("me173x-msdc: refusing NVRAM write at sector %llu\n",
+							       (u64)sector);
+						status = BLK_STS_IOERR;
+						break;
+					}
+					abs_sector = dev->nvram_start + (u32)off;
+				} else {
+					/* blk_read/write take u32 sectors:
+					 * never let data_start + sector
+					 * wrap on huge cards.
+					 */
+					if ((u64)dev->data_start + sector > U32_MAX) {
+						status = BLK_STS_IOERR;
+						break;
+					}
+					abs_sector = dev->data_start + (u32)sector;
+				}
 				if (rq_data_dir(rq) == WRITE) {
 					memcpy(dev->bounce, kaddr, nblks * 512);
 					err = dev->host->blk_write(dev->host,
-								   dev->data_start + (u32)sector,
+								   abs_sector,
 								   dev->bounce, nblks);
 				} else {
 					err = dev->host->blk_read(dev->host,
 								  dev->bounce,
-								  dev->data_start + (u32)sector,
+								  abs_sector,
 								  nblks);
 					if (err == MMC_ERR_NONE)
 						memcpy(kaddr, dev->bounce, nblks * 512);
@@ -949,6 +983,8 @@ static int me173x_msdc_init_work(void *data)
 	struct queue_limits lim = { };
 	u32 data_start = 0;
 	u32 data_sectors = 0;
+	u32 nvram_start = 0;
+	u32 nvram_sectors = 0;
 	int err;
 
 	host = mmc_get_host(0);
@@ -972,10 +1008,14 @@ static int me173x_msdc_init_work(void *data)
 	}
 	dev_info(&pdev->dev, "eMMC card initialised\n");
 
-	err = me173x_msdc_read_pmt(host, &data_start, &data_sectors);
+	err = me173x_msdc_read_pmt(host, &data_start, &data_sectors,
+				   &nvram_start, &nvram_sectors);
 	if (err)
 		return err;
 	dev->data_start = data_start;
+	dev->data_sectors = data_sectors;
+	dev->nvram_start = nvram_start;
+	dev->nvram_sectors = nvram_sectors;
 	dev_info(&pdev->dev, "USRDATA at sector %u, %u sectors\n",
 		 data_start, data_sectors);
 
@@ -1023,7 +1063,11 @@ static int me173x_msdc_init_work(void *data)
 	dev->disk->fops = &me173x_msdc_fops;
 	dev->disk->private_data = dev;
 	snprintf(dev->disk->disk_name, sizeof(dev->disk->disk_name), "mmcblk0");
-	set_capacity(dev->disk, data_sectors);
+	/* Disk window = USRDATA followed by the NVRAM tail; p3 is
+	 * declared on the tail and queue_rq redirects it to the real
+	 * NVRAM area (read-only).
+	 */
+	set_capacity(dev->disk, data_sectors + nvram_sectors);
 
 	platform_set_drvdata(pdev, dev);
 
@@ -1032,6 +1076,15 @@ static int me173x_msdc_init_work(void *data)
 		put_disk(dev->disk);
 		blk_mq_free_tag_set(&dev->tag_set);
 		return err;
+	}
+	if (nvram_sectors) {
+		extern int bdev_add_partition(struct gendisk *disk, int partno,
+					      sector_t start, sector_t length);
+		int pr = bdev_add_partition(dev->disk, 3, data_sectors,
+					   nvram_sectors);
+
+		pr_info("me173x-msdc: NVRAM tail p3 add ret=%d start=%u sectors=%u\n",
+			pr, data_sectors, nvram_sectors);
 	}
 
 	dev->disk_registered = true;

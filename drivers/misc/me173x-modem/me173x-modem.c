@@ -41,6 +41,9 @@
 #include <linux/soc/mediatek/me173x-sdio.h>
 #include <linux/pci.h>
 #include <linux/kfifo.h>
+#include <linux/tty.h>
+#include <linux/tty_driver.h>
+#include <linux/tty_flip.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 
@@ -593,7 +596,8 @@ static unsigned long g_stp_last_rx;
 static atomic_t g_stp_info_frames = ATOMIC_INIT(0);
 static atomic_t g_stp_other_frames = ATOMIC_INIT(0);
 static struct hci_dev *g_hci_dev;
-static DEFINE_KFIFO(g_gps_fifo, u8, 65536);
+static struct tty_port g_gps_port;
+static struct tty_struct *g_gps_tty_struct;
 static DEFINE_KFIFO(g_fm_fifo, u8, 65536);
 
 static void me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
@@ -659,7 +663,10 @@ static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 		break;
 	}
 	case ME173X_STP_TYPE_GPS:
-		kfifo_in(&g_gps_fifo, data, len);
+		if (g_gps_tty_struct) {
+			tty_insert_flip_string(&g_gps_port, data, len);
+			tty_flip_buffer_push(&g_gps_port);
+		}
 		break;
 	case ME173X_STP_TYPE_FM:
 		kfifo_in(&g_fm_fifo, data, len);
@@ -1656,6 +1663,148 @@ static int me173x_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
 	return ret;
 }
 
+
+/* ---- GPS over tty (/dev/ttyME0), STP type 2 = NMEA ---- */
+static struct tty_driver *g_gps_tty_driver;
+
+static void me173x_gpio_mode_out(void __iomem *gpio, int pin, int mode,
+				 int out_high)
+{
+	unsigned int mode_off = 0xC00 + (pin / 5) * 16;
+	unsigned int shift = (pin % 5) * 3;
+	unsigned int word_off = (pin / 16) * 16;
+	unsigned int bit = pin % 16;
+
+	writew(7 << shift, gpio + mode_off + 8);
+	writew(mode << shift, gpio + mode_off + 4);
+	writew(BIT(bit), gpio + word_off + 4);	/* DIR = out */
+	if (out_high)
+		writew(BIT(bit), gpio + 0x800 + word_off + 4);
+	else
+		writew(BIT(bit), gpio + 0x800 + word_off + 8);
+}
+
+static void me173x_gps_pins(bool on)
+{
+	void __iomem *gpio = ioremap(ME173X_GPIO_BASE, ME173X_GPIO_SIZE);
+
+	if (!gpio)
+		return;
+	/* GPS_SYNC GPIO141: mode 4 = MD1_GPS_SYNC (DCT), mode 0 when off.
+	 * GPS_LNA GPIO175: GPIO out, high when GPS is on.
+	 */
+	me173x_gpio_mode_out(gpio, 141, on ? 4 : 0, false);
+	me173x_gpio_mode_out(gpio, 175, 0, on);
+	iounmap(gpio);
+	dev_info(NULL, "me173x-modem: GPS pins sync141=%s lna175=%s\n",
+		 on ? "mux" : "gpio", on ? "high" : "low");
+}
+
+static int me173x_gps_tty_open(struct tty_struct *tty, struct file *filp)
+{
+	g_gps_tty_struct = tty;
+	return tty_port_open(&g_gps_port, tty, filp);
+}
+
+static void me173x_gps_tty_close(struct tty_struct *tty, struct file *filp)
+{
+	g_gps_tty_struct = NULL;
+	tty_port_close(&g_gps_port, tty, filp);
+}
+
+static ssize_t me173x_gps_tty_write(struct tty_struct *tty, const u8 *buf,
+				    size_t count)
+{
+	u8 *data;
+	int ret;
+
+	data = kmalloc(count, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	if (copy_from_user(data, buf, count)) {
+		kfree(data);
+		return -EFAULT;
+	}
+	me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_GPS, data, count);
+	kfree(data);
+	ret = count;
+	return ret;
+}
+
+static unsigned int me173x_gps_tty_write_room(struct tty_struct *tty)
+{
+	return 4096;
+}
+
+static const struct tty_operations me173x_gps_tty_ops = {
+	.open = me173x_gps_tty_open,
+	.close = me173x_gps_tty_close,
+	.write = me173x_gps_tty_write,
+	.write_room = me173x_gps_tty_write_room,
+};
+
+static int me173x_gps_probe_pci(struct pci_dev *pdev)
+{
+	int ret;
+
+	me173x_gps_pins(true);
+	ret = me173x_wmt_func_ctrl(ME173X_WMT_DRV_GPS, true);
+	if (ret) {
+		dev_err(&pdev->dev, "GPS func on failed %d\n", ret);
+		me173x_gps_pins(false);
+		return ret;
+	}
+
+	tty_port_init(&g_gps_port);
+	g_gps_tty_driver = tty_alloc_driver(1, TTY_DRIVER_DYNAMIC_DEV);
+	if (IS_ERR(g_gps_tty_driver)) {
+		ret = PTR_ERR(g_gps_tty_driver);
+		g_gps_tty_driver = NULL;
+		goto err_pins;
+	}
+	g_gps_tty_driver->driver_name = "me173x_gps";
+	g_gps_tty_driver->name = "ttyME";
+	g_gps_tty_driver->major = 0;
+	g_gps_tty_driver->minor_start = 0;
+	g_gps_tty_driver->type = TTY_DRIVER_TYPE_SERIAL;
+	g_gps_tty_driver->subtype = SERIAL_TYPE_NORMAL;
+	g_gps_tty_driver->init_termios = tty_std_termios;
+	g_gps_tty_driver->init_termios.c_cflag =
+		B9600 | CS8 | CREAD | HUPCL | CLOCAL;
+	g_gps_tty_driver->flags |= TTY_DRIVER_REAL_RAW;
+	g_gps_tty_driver->ops = &me173x_gps_tty_ops;
+
+	ret = tty_register_driver(g_gps_tty_driver);
+	if (ret)
+		goto err_put;
+	if (!tty_port_register_device(&g_gps_port, g_gps_tty_driver, 0, NULL)) {
+		/* device node created */
+	}
+	dev_info(&pdev->dev, "GPS tty registered (/dev/ttyME0)\n");
+	return 0;
+
+err_put:
+	tty_driver_kref_put(g_gps_tty_driver);
+	g_gps_tty_driver = NULL;
+err_pins:
+	me173x_wmt_func_ctrl(ME173X_WMT_DRV_GPS, false);
+	me173x_gps_pins(false);
+	return ret;
+}
+
+static void me173x_gps_remove_pci(struct pci_dev *pdev)
+{
+	if (g_gps_tty_driver) {
+		tty_unregister_device(g_gps_tty_driver, 0);
+		tty_unregister_driver(g_gps_tty_driver);
+		tty_driver_kref_put(g_gps_tty_driver);
+		g_gps_tty_driver = NULL;
+	}
+	me173x_wmt_func_ctrl(ME173X_WMT_DRV_GPS, false);
+	me173x_gps_pins(false);
+	dev_info(&pdev->dev, "GPS removed\n");
+}
+
 static int me173x_bt_probe_pci(struct pci_dev *pdev)
 {
 	static const u8 bdaddr[6] = { 0x58, 0x4c, 0x31, 0x45, 0x4d, 0x58 };
@@ -1728,8 +1877,7 @@ static int me173x_pci_probe(struct pci_dev *pdev,
 		dev_info(&pdev->dev, "Wi-Fi function present (cfg80211 TODO)\n");
 		return -ENODEV;
 	case 0x0003:
-		dev_info(&pdev->dev, "GPS function present (tty TODO)\n");
-		return -ENODEV;
+		return me173x_gps_probe_pci(pdev);
 	case 0x0004:
 		dev_info(&pdev->dev, "FM function present (V4L2 TODO)\n");
 		return -ENODEV;
@@ -1742,6 +1890,8 @@ static void me173x_pci_remove(struct pci_dev *pdev)
 {
 	if (pdev->device == 0x0002)
 		me173x_bt_remove_pci(pdev);
+	else if (pdev->device == 0x0003)
+		me173x_gps_remove_pci(pdev);
 }
 
 static const struct pci_device_id me173x_pci_ids[] = {

@@ -1793,12 +1793,15 @@ static int me173x_modem_work(void *data)
 		if (!ret) {
 			g_pci_registered = true;
 			/* Registration alone did not probe the already
-			 * enumerated virtual devices on this kernel;
-			 * drive the attach explicitly (same effect as
-			 * a bus rescan).
+			 * enumerated virtual devices on this kernel (a
+			 * sysfs rescan does).  Rescan bus 0 explicitly.
 			 */
-			ret = driver_attach(&me173x_pci_driver.driver);
-			dev_info(dev, "PCI driver_attach ret=%d\n", ret);
+			{
+				struct pci_bus *bus = pci_find_bus(0, 0);
+
+				if (bus)
+					pci_rescan_bus(bus);
+			}
 		}
 		dev_info(dev, "PCI driver register ret=%d\n", ret);
 	}

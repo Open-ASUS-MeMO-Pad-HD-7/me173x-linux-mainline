@@ -643,7 +643,7 @@ static int me173x_uart_wmt_xchg(struct device *dev,
 				const u8 *evt_expect, unsigned int evt_len,
 				unsigned int timeout_ms)
 {
-	u8 payload[64];
+	u8 payload[1024];
 	u8 type;
 	int len, tries;
 
@@ -669,7 +669,7 @@ static int me173x_uart_wmt_xchg(struct device *dev,
 			    memcmp(payload, evt_expect, evt_len)) {
 				dev_info(dev,
 					 "UART WMT evt mismatch got %d bytes %*ph expect %*ph\n",
-					 len, len, payload,
+					 len, (int)min_t(int, len, 64), payload,
 					 (int)evt_len, evt_expect);
 				return -EIO;
 			}

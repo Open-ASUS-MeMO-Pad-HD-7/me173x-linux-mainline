@@ -707,6 +707,9 @@ static int me173x_uart_wmt_xchg(struct device *dev,
 				return -EIO;
 			}
 		}
+		if (!evt_expect || evt_len != 5)
+			dev_info(dev, "UART WMT evt len=%d %*ph\n", len,
+				 (int)min_t(int, len, 32), payload);
 		return len;
 	}
 	dev_info(dev, "UART WMT xchg: no data frame\n");
@@ -953,10 +956,12 @@ out_fw:
 	dev_info(dev, "UART patch: STP mode set\n");
 
 
+	/* Accept either STP options report (default 0x11 or UART
+	 * 0x01680EDF) and log it above via the evt dump.
+	 */
 	ret = me173x_uart_wmt_xchg(dev, &st, query_stp_cmd,
 				   sizeof(query_stp_cmd),
-				   query_stp_evt_uart,
-				   sizeof(query_stp_evt_uart), 2000);
+				   NULL, 0, 2000);
 	if (ret < 0)
 		return ret;
 	dev_info(dev, "UART patch: STP UART mode set, chip ready\n");

@@ -1743,11 +1743,33 @@ static const struct tty_operations me173x_gps_tty_ops = {
 	.write_room = me173x_gps_tty_write_room,
 };
 
+/* WMT SET_REG write (opcode 8, op=1 write, type=1 reg), 1 register. */
+static int me173x_wmt_reg_write(u32 addr, u32 val, u32 mask)
+{
+	static const u8 evt[8] = { 0x02, 0x08, 0x04, 0x00, 0x00, 0x01, 0x00, 0x01 };
+	u8 cmd[20] = {
+		0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
+	};
+	int ret;
+
+	memcpy(cmd + 8, &addr, 4);
+	memcpy(cmd + 12, &val, 4);
+	memcpy(cmd + 16, &mask, 4);
+	ret = me173x_uart_wmt_xchg(NULL, &g_stp, cmd, sizeof(cmd),
+				   evt, sizeof(evt), 2000);
+	if (ret)
+		pr_info("me173x-modem: WMT reg write 0x%08x val 0x%08x ret=%d\n",
+			addr, val, ret);
+	return ret;
+}
+
 static int me173x_gps_probe_pci(struct pci_dev *pdev)
 {
 	int ret;
 
 	me173x_gps_pins(true);
+	/* Chip-side GPS sync pin mux: 0x80050078 bits 30:28 = 1. */
+	me173x_wmt_reg_write(0x80050078, 1u << 28, 7u << 28);
 	ret = me173x_wmt_func_ctrl(ME173X_WMT_DRV_GPS, true);
 	if (ret) {
 		dev_err(&pdev->dev, "GPS func on failed %d\n", ret);

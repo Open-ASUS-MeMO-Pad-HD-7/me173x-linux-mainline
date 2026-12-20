@@ -1822,12 +1822,45 @@ static const u8 me173x_bt_mac_fallback[6] = { 0x00, 0x00, 0x46, 0xbb, 0xff, 0x01
 static const u8 me173x_wifi_mac_fallback[6] = { 0x00, 0x00, 0x46, 0xee, 0xaa, 0x02 };
 static u8 me173x_wifi_mac[6];
 
+/* Locate the BT_ADDR item (LID 1): a u16 LID followed by the 6-byte
+ * address (ap_nvram_btradio_mt6610_struct starts with it).  Require a
+ * valid unicast, globally administered address and a zeroed tail so
+ * packed calibration data does not match.
+ */
+static int me173x_nvram_find_bt_mac(u8 out[6])
+{
+	static const u8 zero[8];
+	size_t k;
+
+	if (!g_nvram_buf)
+		return -ENODATA;
+	for (k = 0; k + 16 <= g_nvram_len; k++) {
+		const u8 *mac = g_nvram_buf + k + 2;
+
+		if (g_nvram_buf[k] != 0x01 || g_nvram_buf[k + 1] != 0x00)
+			continue;
+		if (mac[0] & 1)		/* multicast */
+			continue;
+		if (mac[0] == 0 && mac[1] == 0)
+			continue;
+		if (!memcmp(mac, zero, 6) ||
+		    !memcmp(mac, "\xff\xff\xff\xff\xff\xff", 6))
+			continue;
+		if (memcmp(g_nvram_buf + k + 8, zero, sizeof(zero)))
+			continue;
+		memcpy(out, mac, 6);
+		return 0;
+	}
+	return -ENOENT;
+}
+
 static void me173x_nvram_get_mac(bool bt, u8 out[6])
 {
-	/* TODO(nvram): locate the APCFG/APRDEB/BT_ADDR item
-	 * (ap_nvram_btradio_mt6610_struct, MAC first) and the WIFI item
-	 * (MT6620_CFG_PARAM_STRUCT, MAC at +4) in the NVRAM image.
+	/* TODO(nvram): the WiFi item (MT6620_CFG_PARAM_STRUCT, MAC at
+	 * +4) still needs the libnvram container decode.
 	 */
+	if (bt && me173x_nvram_find_bt_mac(out) == 0)
+		return;
 	memcpy(out, bt ? me173x_bt_mac_fallback : me173x_wifi_mac_fallback,
 	       sizeof(me173x_bt_mac_fallback));
 }

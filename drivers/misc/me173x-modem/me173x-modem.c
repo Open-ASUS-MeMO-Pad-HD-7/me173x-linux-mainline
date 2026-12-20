@@ -621,8 +621,17 @@ static int me173x_uart_stp_recv(struct me173x_uart_stp *st, u8 *payload,
 	*type_out = (b1 >> 4) & 0xf;
 	st->ack = (b0 >> 3) & 7;
 	len = ((b1 & 0xf) << 8) | b2;
-	if (len > cap)
+	if (len > cap) {
+		int k;
+
+		pr_info("me173x-modem: STP oversized frame type %u len %d, draining\n",
+			*type_out, len);
+		for (k = 0; k < len + 2; k++) {
+			if (me173x_uart_recv_byte(st, deadline) < 0)
+				return -ETIMEDOUT;
+		}
 		return -EOVERFLOW;
+	}
 	for (i = 0; i < len; i++) {
 		int c = me173x_uart_recv_byte(st, deadline);
 
@@ -648,10 +657,12 @@ static int me173x_uart_wmt_xchg(struct device *dev,
 	int len, tries;
 
 	me173x_uart_stp_send(st, cmd, cmd_len);
-	for (tries = 0; tries < 8; tries++) {
+	for (tries = 0; tries < 64; tries++) {
 		memset(payload, 0, sizeof(payload));
 		len = me173x_uart_stp_recv(st, payload, sizeof(payload),
 					   &type, timeout_ms);
+		if (len == -EOVERFLOW)
+			continue;
 		if (len < 0) {
 			dev_info(dev, "UART WMT xchg timeout (cmd %*ph)\n",
 				 min_t(unsigned int, cmd_len, 10), cmd);

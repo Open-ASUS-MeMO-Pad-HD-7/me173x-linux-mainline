@@ -598,6 +598,7 @@ static atomic_t g_stp_other_frames = ATOMIC_INIT(0);
 static struct hci_dev *g_hci_dev;
 static struct tty_port g_gps_port;
 static struct tty_struct *g_gps_tty_struct;
+static atomic_t g_gps_frames = ATOMIC_INIT(0);
 static DEFINE_KFIFO(g_fm_fifo, u8, 65536);
 
 static void me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
@@ -663,6 +664,9 @@ static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 		break;
 	}
 	case ME173X_STP_TYPE_GPS:
+		if (atomic_inc_return(&g_gps_frames) <= 8)
+			pr_info("me173x-modem: GPS RX len %u: %*ph\n", len,
+				(int)min_t(unsigned int, len, 48), data);
 		if (g_gps_tty_struct) {
 			tty_insert_flip_string(&g_gps_port, data, len);
 			tty_flip_buffer_push(&g_gps_port);

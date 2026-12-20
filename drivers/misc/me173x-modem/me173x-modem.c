@@ -39,6 +39,10 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/soc/mediatek/me173x-sdio.h>
+#include <linux/pci.h>
+#include <linux/kfifo.h>
+#include <net/bluetooth/bluetooth.h>
+#include <net/bluetooth/hci_core.h>
 
 
 #define ME173X_MODEM_FW_PATCH	"mt6628/mt6628_patch_e2_hdr.bin"
@@ -563,15 +567,45 @@ struct me173x_uart_stp {
 	u8 ack;
 };
 
-static void me173x_uart_stp_send(struct me173x_uart_stp *st,
+#define ME173X_STP_MAX_FRAME	2048
+#define ME173X_STP_TYPE_BT	0
+#define ME173X_STP_TYPE_FM	1
+#define ME173X_STP_TYPE_GPS	2
+#define ME173X_STP_TYPE_WIFI	3
+#define ME173X_STP_TYPE_WMT	4
+#define ME173X_STP_TYPE_INFO	5
+
+struct me173x_stp_frame {
+	struct list_head list;
+	u8 type;
+	u16 len;
+	u8 data[ME173X_STP_MAX_FRAME];
+};
+
+static struct me173x_uart_stp g_stp;
+static DEFINE_MUTEX(g_stp_tx_lock);
+static LIST_HEAD(g_wmt_rx_queue);
+static DEFINE_SPINLOCK(g_wmt_rx_lock);
+static struct task_struct *g_rx_task;
+static struct completion g_rx_done;
+static bool g_rx_stop;
+static unsigned long g_stp_last_rx;
+static atomic_t g_stp_info_frames = ATOMIC_INIT(0);
+static atomic_t g_stp_other_frames = ATOMIC_INIT(0);
+static struct hci_dev *g_hci_dev;
+static DEFINE_KFIFO(g_gps_fifo, u8, 65536);
+static DEFINE_KFIFO(g_fm_fifo, u8, 65536);
+
+static void me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
 				  const u8 *payload, unsigned int len)
 {
 	u8 hdr[4];
 	u16 crc = me173x_stp_crc16(payload, len);
 	unsigned int k;
 
+	mutex_lock(&g_stp_tx_lock);
 	hdr[0] = 0x80 | (st->seq << 3) | st->ack;
-	hdr[1] = (4 << 4) | ((len >> 8) & 0x0f);	/* type 4 = WMT */
+	hdr[1] = (type << 4) | ((len >> 8) & 0x0f);
 	hdr[2] = len & 0xff;
 	hdr[3] = hdr[0] + hdr[1] + hdr[2];
 	for (k = 0; k < 4; k++)
@@ -581,69 +615,182 @@ static void me173x_uart_stp_send(struct me173x_uart_stp *st,
 	me173x_uart_putc(st->uart, crc & 0xff);
 	me173x_uart_putc(st->uart, crc >> 8);
 	st->seq = (st->seq + 1) & 7;
+	mutex_unlock(&g_stp_tx_lock);
 }
 
-static int me173x_uart_recv_byte(struct me173x_uart_stp *st,
-				 unsigned long deadline)
+static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 {
-	while (time_before(jiffies, deadline)) {
-		if (readl(st->uart + 0x14) & 1)
-			return readl(st->uart + 0x00) & 0xff;
-		udelay(50);
+	g_stp_last_rx = jiffies;
+
+	switch (type) {
+	case ME173X_STP_TYPE_WMT: {
+		struct me173x_stp_frame *fr;
+		unsigned long flags;
+
+		if (!len)
+			return;
+		fr = kmalloc(sizeof(*fr), GFP_KERNEL);
+		if (!fr)
+			return;
+		fr->type = type;
+		fr->len = len;
+		memcpy(fr->data, data, len);
+		spin_lock_irqsave(&g_wmt_rx_lock, flags);
+		list_add_tail(&fr->list, &g_wmt_rx_queue);
+		spin_unlock_irqrestore(&g_wmt_rx_lock, flags);
+		break;
 	}
-	return -ETIMEDOUT;
+	case ME173X_STP_TYPE_BT: {
+		struct sk_buff *skb;
+
+		if (!g_hci_dev || len < 1)
+			return;
+		if (data[0] < 0x01 || data[0] > 0x04)
+			return;
+		skb = bt_skb_alloc(len - 1, GFP_ATOMIC);
+		if (!skb)
+			return;
+		skb_put_data(skb, data + 1, len - 1);
+		bt_cb(skb)->pkt_type = data[0];
+		hci_recv_frame(g_hci_dev, skb);	/* consumes skb */
+		break;
+	}
+	case ME173X_STP_TYPE_GPS:
+		kfifo_in(&g_gps_fifo, data, len);
+		break;
+	case ME173X_STP_TYPE_FM:
+		kfifo_in(&g_fm_fifo, data, len);
+		break;
+	case ME173X_STP_TYPE_INFO:
+		atomic_inc(&g_stp_info_frames);
+		pr_info("me173x-modem: STP info frame len %u: %*ph\n",
+			len, (int)min_t(unsigned int, len, 64), data);
+		break;
+	default:
+		atomic_inc(&g_stp_other_frames);
+		break;
+	}
 }
 
-/* Receive one STP frame.  Returns payload length (>=0), or -ETIMEDOUT.
- * Ack-only frames (len 0) return 0.  CRC bytes are consumed but not
- * verified (the ROM sends zero CRC placeholders).
- */
-static int me173x_uart_stp_recv(struct me173x_uart_stp *st, u8 *payload,
-				unsigned int cap, u8 *type_out,
-				unsigned int timeout_ms)
+static int me173x_stp_rx_thread(void *data)
 {
-	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
-	int b0, b1, b2, b3, len, i;
+	enum { RX_SYNC, RX_HDR, RX_PAYLOAD, RX_CRC1, RX_CRC2 } state = RX_SYNC;
+	static u8 framebuf[ME173X_STP_MAX_FRAME];
+	u8 hdr[4];
+	int hidx = 0, idle = 0;
+	unsigned int remaining = 0, payload_len = 0, frame_len = 0;
+	u8 type = 0;
+	bool oversized = false;
 
-	do {
-		b0 = me173x_uart_recv_byte(st, deadline);
-		if (b0 < 0)
-			return -ETIMEDOUT;
-	} while (!(b0 & 0x80));
+	while (!READ_ONCE(g_rx_stop)) {
+		u32 lsr = readl(g_stp.uart + 0x14);
 
-	b1 = me173x_uart_recv_byte(st, deadline);
-	b2 = me173x_uart_recv_byte(st, deadline);
-	b3 = me173x_uart_recv_byte(st, deadline);
-	if (b1 < 0 || b2 < 0 || b3 < 0)
-		return -ETIMEDOUT;
-	(void)b3;
-
-	*type_out = (b1 >> 4) & 0xf;
-	st->ack = (b0 >> 3) & 7;
-	len = ((b1 & 0xf) << 8) | b2;
-	if (len > cap) {
-		int k;
-
-		pr_info("me173x-modem: STP oversized frame type %u len %d, draining\n",
-			*type_out, len);
-		for (k = 0; k < len + 2; k++) {
-			if (me173x_uart_recv_byte(st, deadline) < 0)
-				return -ETIMEDOUT;
+		if (!(lsr & 1)) {
+			cpu_relax();
+			if (++idle > 20000) {
+				cond_resched();
+				idle = 0;
+			}
+			continue;
 		}
-		return -EOVERFLOW;
-	}
-	for (i = 0; i < len; i++) {
-		int c = me173x_uart_recv_byte(st, deadline);
+		idle = 0;
+		{
+			u8 byte = readl(g_stp.uart + 0x00) & 0xff;
 
-		if (c < 0)
-			return -ETIMEDOUT;
-		payload[i] = c;
+			switch (state) {
+			case RX_SYNC:
+				if (byte & 0x80) {
+					hdr[0] = byte;
+					hidx = 1;
+					state = RX_HDR;
+				}
+				break;
+			case RX_HDR:
+				hdr[hidx++] = byte;
+				if (hidx == 4) {
+					type = (hdr[1] >> 4) & 0xf;
+					g_stp.ack = (hdr[0] >> 3) & 7;
+					frame_len = ((hdr[1] & 0xf) << 8) | hdr[2];
+					oversized = frame_len > ME173X_STP_MAX_FRAME;
+					if (oversized)
+						pr_info("me173x-modem: STP oversized frame type %u len %u, draining\n",
+							type, frame_len);
+					remaining = frame_len;
+					payload_len = 0;
+					state = frame_len ? RX_PAYLOAD : RX_CRC1;
+				}
+				break;
+			case RX_PAYLOAD:
+				if (!oversized)
+					framebuf[payload_len++] = byte;
+				if (--remaining == 0)
+					state = RX_CRC1;
+				break;
+			case RX_CRC1:
+				state = RX_CRC2;
+				break;
+			case RX_CRC2:
+				if (!oversized)
+					me173x_stp_dispatch(type, framebuf,
+							    payload_len);
+				state = RX_SYNC;
+				break;
+			}
+		}
 	}
-	for (i = 0; i < 2; i++) {
-		if (me173x_uart_recv_byte(st, deadline) < 0)
-			return -ETIMEDOUT;
+
+	kthread_complete_and_exit(&g_rx_done, 0);
+}
+
+static int me173x_stp_rx_start(void __iomem *uart)
+{
+	struct me173x_stp_frame *fr, *tmp;
+	unsigned long flags;
+
+	g_stp.uart = uart;
+	g_stp.seq = 0;
+	g_stp.ack = 0;
+	g_rx_stop = false;
+	g_stp_last_rx = jiffies;
+
+	spin_lock_irqsave(&g_wmt_rx_lock, flags);
+	list_for_each_entry_safe(fr, tmp, &g_wmt_rx_queue, list) {
+		list_del(&fr->list);
+		kfree(fr);
 	}
-	return len;
+	spin_unlock_irqrestore(&g_wmt_rx_lock, flags);
+
+	init_completion(&g_rx_done);
+	g_rx_task = kthread_run(me173x_stp_rx_thread, NULL, "me173x-stp-rx");
+	if (IS_ERR(g_rx_task))
+		return PTR_ERR(g_rx_task);
+	return 0;
+}
+
+static void me173x_stp_rx_stop(void)
+{
+	if (!g_rx_task)
+		return;
+	WRITE_ONCE(g_rx_stop, true);
+	wait_for_completion_timeout(&g_rx_done, msecs_to_jiffies(3000));
+	g_rx_task = NULL;
+}
+
+static void me173x_stp_wait_quiet(unsigned int quiet_ms,
+				  unsigned int max_ms)
+{
+	unsigned long start = jiffies;
+	unsigned long last = g_stp_last_rx;
+
+	while (time_before(jiffies, start + msecs_to_jiffies(max_ms))) {
+		msleep(20);
+		if (g_stp_last_rx != last) {
+			last = g_stp_last_rx;
+			continue;
+		}
+		if (time_after(jiffies, last + msecs_to_jiffies(quiet_ms)))
+			break;
+	}
 }
 
 static int me173x_uart_wmt_xchg(struct device *dev,
@@ -652,67 +799,59 @@ static int me173x_uart_wmt_xchg(struct device *dev,
 				const u8 *evt_expect, unsigned int evt_len,
 				unsigned int timeout_ms)
 {
-	u8 payload[1024];
-	u8 type;
-	int len, tries;
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+	long info_before = atomic_read(&g_stp_info_frames);
 
-	me173x_uart_stp_send(st, cmd, cmd_len);
-	for (tries = 0; tries < 64; tries++) {
-		memset(payload, 0, sizeof(payload));
-		len = me173x_uart_stp_recv(st, payload, sizeof(payload),
-					   &type, timeout_ms);
-		if (len == -EOVERFLOW)
-			continue;
-		if (len < 0) {
-			dev_info(dev, "UART WMT xchg timeout (cmd %*ph)\n",
-				 min_t(unsigned int, cmd_len, 10), cmd);
-			return len;
+	me173x_stp_send_frame(st, ME173X_STP_TYPE_WMT, cmd, cmd_len);
+	while (time_before(jiffies, deadline)) {
+		struct me173x_stp_frame *fr = NULL;
+		unsigned long flags;
+
+		spin_lock_irqsave(&g_wmt_rx_lock, flags);
+		if (!list_empty(&g_wmt_rx_queue)) {
+			fr = list_first_entry(&g_wmt_rx_queue,
+					      struct me173x_stp_frame, list);
+			list_del(&fr->list);
 		}
-		if (len == 0)
-			continue;	/* ack-only frame */
-		if (type != 4) {
-			dev_info(dev, "UART STP frame type %u len %d: %*ph\n",
-				 type, len, (int)min_t(int, len, 320), payload);
-			/* After the last patch fragment the chip sends
-			 * STP info frames (a boot/exception dump) instead
-			 * of the fragment EVT; treat them as segment
-			 * completion, draining until the line is quiet.
+		spin_unlock_irqrestore(&g_wmt_rx_lock, flags);
+
+		if (!fr) {
+			/* last-fragment completion arrives as STP
+			 * info frames instead of a WMT EVT
 			 */
-			if (type == 5 && evt_len == 5 && evt_expect &&
-			    evt_expect[0] == 0x02 && evt_expect[1] == 0x01) {
-				for (;;) {
-					int l2 = me173x_uart_stp_recv(st,
-								      payload,
-								      sizeof(payload),
-								      &type, 700);
-
-					if (l2 < 0)
-						break;
-					dev_info(dev, "UART STP drain type %u len %d: %*ph\n",
-						 type, l2,
-						 (int)min_t(int, l2, 320),
-						 payload);
-				}
-				return len;
-			}
+			if (evt_expect && evt_len == 5 &&
+			    evt_expect[0] == 0x02 && evt_expect[1] == 0x01 &&
+			    atomic_read(&g_stp_info_frames) > info_before)
+				return 1;
+			msleep(2);
 			continue;
 		}
-		if (evt_expect) {
-			if (len != (int)evt_len ||
-			    memcmp(payload, evt_expect, evt_len)) {
-				dev_info(dev,
-					 "UART WMT evt mismatch got %d bytes %*ph expect %*ph\n",
-					 len, (int)min_t(int, len, 64), payload,
-					 (int)evt_len, evt_expect);
-				return -EIO;
-			}
+
+		if (!evt_expect) {
+			if (fr->len != 5)
+				dev_info(dev, "UART WMT evt len=%d %*ph\n",
+					 fr->len,
+					 (int)min_t(unsigned int, fr->len, 32),
+					 fr->data);
+			kfree(fr);
+			return 0;
 		}
-		if (!evt_expect || evt_len != 5)
-			dev_info(dev, "UART WMT evt len=%d %*ph\n", len,
-				 (int)min_t(int, len, 32), payload);
-		return len;
+		if (fr->len != evt_len || memcmp(fr->data, evt_expect, evt_len)) {
+			dev_info(dev,
+				 "UART WMT evt mismatch got %d bytes %*ph expect %*ph\n",
+				 fr->len, (int)min_t(unsigned int, fr->len, 64),
+				 fr->data, (int)evt_len, evt_expect);
+			kfree(fr);
+			return -EIO;
+		}
+		if (evt_len != 5)
+			dev_info(dev, "UART WMT evt len=%d %*ph\n", fr->len,
+				 (int)min_t(unsigned int, fr->len, 32), fr->data);
+		kfree(fr);
+		return 0;
 	}
-	dev_info(dev, "UART WMT xchg: no data frame\n");
+	dev_info(dev, "UART WMT xchg timeout (cmd %*ph)\n",
+		 (int)min_t(unsigned int, cmd_len, 10), cmd);
 	return -ETIMEDOUT;
 }
 
@@ -803,7 +942,7 @@ static int me173x_uart_patch_download(struct device *dev,
 	static const u8 query_stp_evt_uart[] = {
 		0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0xDF, 0x0E, 0x68, 0x01,
 	};
-	struct me173x_uart_stp st = { .uart = uart, .seq = 0, .ack = 0 };
+	struct me173x_uart_stp *st = &g_stp;
 	unsigned int pi;
 	int ret;
 
@@ -815,6 +954,9 @@ static int me173x_uart_patch_download(struct device *dev,
 	me173x_combo_reset(dev);
 	mdelay(200);
 	me173x_uart_set_baud(uart, 115200);
+	ret = me173x_stp_rx_start(uart);
+	if (ret)
+		return ret;
 
 	for (pi = 0; pi < ARRAY_SIZE(patch_names); pi++) {
 		const struct firmware *fw;
@@ -837,7 +979,7 @@ static int me173x_uart_patch_download(struct device *dev,
 		body = fw->data + 28;
 		body_len = fw->size - 28;
 
-		ret = me173x_uart_wmt_xchg(dev, &st, me173x_patch_address_cmd,
+		ret = me173x_uart_wmt_xchg(dev, st, me173x_patch_address_cmd,
 					   sizeof(me173x_patch_address_cmd),
 					   me173x_patch_address_evt,
 					   sizeof(me173x_patch_address_evt),
@@ -856,7 +998,7 @@ static int me173x_uart_patch_download(struct device *dev,
 		pcmd[12] = 0;
 		dev_info(dev, "UART patch %s: addr=%*ph body=%u\n",
 			 patch_names[pi], 4, fw->data + 24, body_len);
-		ret = me173x_uart_wmt_xchg(dev, &st, pcmd, sizeof(pcmd),
+		ret = me173x_uart_wmt_xchg(dev, st, pcmd, sizeof(pcmd),
 					   me173x_patch_address_evt,
 					   sizeof(me173x_patch_address_evt),
 					   2000);
@@ -880,7 +1022,7 @@ static int me173x_uart_patch_download(struct device *dev,
 			pkt[4] = (off + frag_len >= body_len) ? 3 :
 				 (frag_no == 0 ? 1 : 2);
 			memcpy(pkt + 5, body + off, frag_len);
-			ret = me173x_uart_wmt_xchg(dev, &st, pkt,
+			ret = me173x_uart_wmt_xchg(dev, st, pkt,
 						   5 + frag_len,
 						   me173x_patch_frag_evt,
 						   sizeof(me173x_patch_frag_evt),
@@ -902,7 +1044,7 @@ out_fw:
 			return ret;
 	}
 
-	ret = me173x_uart_wmt_xchg(dev, &st, reset_cmd, sizeof(reset_cmd),
+	ret = me173x_uart_wmt_xchg(dev, st, reset_cmd, sizeof(reset_cmd),
 				   reset_evt, sizeof(reset_evt), 2000);
 	if (ret < 0)
 		return ret;
@@ -912,43 +1054,24 @@ out_fw:
 	 * 115200 link, switch to 4000000 baud, then set STP UART mode
 	 * (vendor init_table_4/5).
 	 */
-	st.seq = 0;
-	st.ack = 0;
+	st->seq = 0;
+	st->ack = 0;
 	/* Drain whatever the chip emits while booting (up to 2s of
 	 * quiet), then set STP mode before baud negotiation.
 	 */
-	{
-		u8 payload[256];
-		u8 type;
-		int l2, n;
-
-		for (n = 0; n < 32; n++) {
-			memset(payload, 0, sizeof(payload));
-			l2 = me173x_uart_stp_recv(&st, payload,
-						  sizeof(payload),
-						  &type, 700);
-			if (l2 == -ETIMEDOUT)
-				break;
-			if (l2 == -EOVERFLOW)
-				continue;
-			if (l2 < 0)
-				break;
-			dev_info(dev, "UART post-reset frame type %u len %d: %*ph\n",
-				 type, l2, (int)min_t(int, l2, 64), payload);
-		}
-	}
-	ret = me173x_uart_wmt_xchg(dev, &st, set_baud_cmd,
+	me173x_stp_wait_quiet(700, 3000);
+	ret = me173x_uart_wmt_xchg(dev, st, set_baud_cmd,
 				   sizeof(set_baud_cmd),
 				   set_baud_evt, sizeof(set_baud_evt), 2000);
 	if (ret < 0)
 		return ret;
 	me173x_uart_set_baud(uart, 4000000);
 	mdelay(200);
-	st.seq = 0;
-	st.ack = 0;
+	st->seq = 0;
+	st->ack = 0;
 	dev_info(dev, "UART patch: baud switched to 4000000\n");
 
-	ret = me173x_uart_wmt_xchg(dev, &st, set_stp_cmd,
+	ret = me173x_uart_wmt_xchg(dev, st, set_stp_cmd,
 				   sizeof(set_stp_cmd),
 				   set_stp_evt, sizeof(set_stp_evt), 2000);
 	if (ret < 0)
@@ -959,7 +1082,7 @@ out_fw:
 	/* Accept either STP options report (default 0x11 or UART
 	 * 0x01680EDF) and log it above via the evt dump.
 	 */
-	ret = me173x_uart_wmt_xchg(dev, &st, query_stp_cmd,
+	ret = me173x_uart_wmt_xchg(dev, st, query_stp_cmd,
 				   sizeof(query_stp_cmd),
 				   NULL, 0, 2000);
 	if (ret < 0)
@@ -986,11 +1109,12 @@ out_fw:
 #define ME173X_STAGE_SDIO_EN	(1 << 4)
 #define ME173X_STAGE_SDIO_XCH	(1 << 5)
 #define ME173X_STAGE_UART_PATCH	(1 << 6)
+#define ME173X_STAGE_BT		(1 << 7)
 
 static int stage_mask = -1;
 module_param(stage_mask, int, 0644);
 MODULE_PARM_DESC(stage_mask,
-		 "Bitmask of bring-up stages to run: 1=PERI gate, 2=GPIO mux, 4=UART init/listen/sweep TX, 8=SDIO dump, 16=SDIO enable, 32=STP exchanges, 64=UART patch download (default -1 = all)");
+		 "Bitmask of bring-up stages to run: 1=PERI gate, 2=GPIO mux, 4=UART init/listen/sweep TX, 8=SDIO dump, 16=SDIO enable, 32=STP exchanges, 64=UART patch download, 128=PCI/BT (default -1 = all)");
 
 static bool me173x_stage_on(int bit)
 {
@@ -1454,6 +1578,158 @@ static void me173x_dump_mem(struct device *dev, const char *tag, u32 addr, int l
 		 len, buf);
 }
 
+
+/* ---- Virtual PCI functions (see me173x-virt-pci-host) ----
+ * 00:01.0 Wi-Fi        [0280] 4d45:0001
+ * 00:02.0 Bluetooth    [0d11] 4d45:0002
+ * 00:03.0 GPS          [0d02] 4d45:0003
+ * 00:04.0 FM radio     [0d03] 4d45:0004
+ * All four are backed by the MT6628 STP transport in this driver:
+ * BT via HCI core, GPS via tty, FM via V4L2, WiFi via cfg80211.
+ */
+#define ME173X_WMT_DRV_BT	0
+#define ME173X_WMT_DRV_FM	1
+#define ME173X_WMT_DRV_GPS	2
+#define ME173X_WMT_DRV_WIFI	3
+
+static int me173x_wmt_func_ctrl(u8 drv_type, bool on)
+{
+	static const u8 evt[5] = { 0x02, 0x06, 0x01, 0x00, 0x00 };
+	u8 cmd[6] = { 0x01, 0x06, 0x02, 0x00, drv_type, on ? 1 : 0 };
+
+	return me173x_uart_wmt_xchg(NULL, &g_stp, cmd, sizeof(cmd),
+				    evt, sizeof(evt), 2000);
+}
+
+static int me173x_bt_open(struct hci_dev *hdev)
+{
+	return 0;
+}
+
+static int me173x_bt_close(struct hci_dev *hdev)
+{
+	return 0;
+}
+
+static int me173x_bt_flush(struct hci_dev *hdev)
+{
+	return 0;
+}
+
+static int me173x_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	u8 type = hci_skb_pkt_type(skb);
+	u8 *payload = kmalloc(skb->len + 1, GFP_KERNEL);
+	int ret = 0;
+
+	if (!payload) {
+		kfree_skb(skb);
+		return -ENOMEM;
+	}
+	payload[0] = type;
+	memcpy(payload + 1, skb->data, skb->len);
+	me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_BT, payload,
+			      skb->len + 1);
+	kfree(payload);
+	kfree_skb(skb);
+	return ret;
+}
+
+static int me173x_bt_probe_pci(struct pci_dev *pdev)
+{
+	static const u8 bdaddr[6] = { 0x58, 0x4c, 0x31, 0x45, 0x4d, 0x58 };
+	struct hci_dev *hdev;
+	int ret;
+
+	ret = me173x_wmt_func_ctrl(ME173X_WMT_DRV_BT, true);
+	if (ret) {
+		dev_err(&pdev->dev, "BT func on failed %d\n", ret);
+		return ret;
+	}
+
+	hdev = hci_alloc_dev();
+	if (!hdev)
+		return -ENOMEM;
+	hdev->bus = 0;
+	hdev->open = me173x_bt_open;
+	hdev->close = me173x_bt_close;
+	hdev->flush = me173x_bt_flush;
+	hdev->send = me173x_bt_send;
+	/* TODO(nvram): real BD address comes from chip NVRAM. */
+	memcpy(hdev->public_addr.b, bdaddr, sizeof(bdaddr));
+
+	ret = hci_register_dev(hdev);
+	if (ret) {
+		hci_free_dev(hdev);
+		return ret;
+	}
+	g_hci_dev = hdev;
+	pci_set_drvdata(pdev, hdev);
+	dev_info(&pdev->dev, "Bluetooth HCI registered\n");
+	return 0;
+}
+
+static void me173x_bt_remove_pci(struct pci_dev *pdev)
+{
+	struct hci_dev *hdev = pci_get_drvdata(pdev);
+
+	g_hci_dev = NULL;
+	if (hdev) {
+		hci_unregister_dev(hdev);
+		hci_free_dev(hdev);
+	}
+	me173x_wmt_func_ctrl(ME173X_WMT_DRV_BT, false);
+	dev_info(&pdev->dev, "Bluetooth removed\n");
+}
+
+static int me173x_pci_probe(struct pci_dev *pdev,
+			    const struct pci_device_id *id)
+{
+	/* Bind functions one by one as they are implemented, in the
+	 * order they come up in this driver; unimplemented functions
+	 * stay unbound for now.
+	 * TODO(nvram): BT address / WiFi MAC come from chip NVRAM.
+	 */
+	switch (id->device) {
+	case 0x0002:
+		return me173x_bt_probe_pci(pdev);
+	case 0x0001:
+		dev_info(&pdev->dev, "Wi-Fi function present (cfg80211 TODO)\n");
+		return -ENODEV;
+	case 0x0003:
+		dev_info(&pdev->dev, "GPS function present (tty TODO)\n");
+		return -ENODEV;
+	case 0x0004:
+		dev_info(&pdev->dev, "FM function present (V4L2 TODO)\n");
+		return -ENODEV;
+	default:
+		return -ENODEV;
+	}
+}
+
+static void me173x_pci_remove(struct pci_dev *pdev)
+{
+	if (pdev->device == 0x0002)
+		me173x_bt_remove_pci(pdev);
+}
+
+static const struct pci_device_id me173x_pci_ids[] = {
+	{ PCI_DEVICE(0x4d45, 0x0001) },
+	{ PCI_DEVICE(0x4d45, 0x0002) },
+	{ PCI_DEVICE(0x4d45, 0x0003) },
+	{ PCI_DEVICE(0x4d45, 0x0004) },
+	{ 0 }
+};
+
+static struct pci_driver me173x_pci_driver = {
+	.name = "me173x-modem",
+	.id_table = me173x_pci_ids,
+	.probe = me173x_pci_probe,
+	.remove = me173x_pci_remove,
+};
+
+static bool g_pci_registered;
+
 static int me173x_modem_work(void *data)
 {
 	static const u8 patch_addr_cmd[] = {
@@ -1480,6 +1756,13 @@ static int me173x_modem_work(void *data)
 	if (combo_reset)
 		me173x_combo_reset(dev);
 	me173x_uart_probe(dev);
+
+	if (me173x_stage_on(ME173X_STAGE_BT)) {
+		ret = pci_register_driver(&me173x_pci_driver);
+		if (!ret)
+			g_pci_registered = true;
+		dev_info(dev, "PCI driver register ret=%d\n", ret);
+	}
 
 	for (i = 0; i < 100 && !me173x_sdio_ready(); i++)
 		msleep(100);
@@ -1611,6 +1894,12 @@ static void __exit me173x_modem_exit(void)
 	mutex_lock(&me173x_modem_task_lock);
 	me173x_modem_task = NULL;
 	mutex_unlock(&me173x_modem_task_lock);
+
+	if (g_pci_registered) {
+		pci_unregister_driver(&me173x_pci_driver);
+		g_pci_registered = false;
+	}
+	me173x_stp_rx_stop();
 }
 
 module_init(me173x_modem_init);

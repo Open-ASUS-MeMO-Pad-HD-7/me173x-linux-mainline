@@ -43,6 +43,41 @@ fm_u32 g_dbg_level = 0xfffffff5;  // Debug level of FM
 
 //fm main data structure
 static struct fm *g_fm = NULL;
+
+/* Small bridge for the main driver: power the FM core up and tune. */
+int me173x_fm_powerup_tune(unsigned int freq100k)
+{
+	struct fm_tune_parm parm;
+	fm_s32 ret;
+
+	if (!g_fm)
+		return -ENODEV;
+	/* fm_open() selects the chip low-level ops and powers the core. */
+	ret = fm_open(g_fm);
+	WCN_DBG(FM_NTC | MAIN, "bridge open ret=%d\n", ret);
+	if (ret < 0)
+		return ret;
+	fm_memset(&parm, 0, sizeof(parm));
+	parm.band = FM_BAND_UE;
+	parm.space = 10;
+	parm.hilo = 0;
+	parm.freq = freq100k;
+	ret = fm_powerup(g_fm, &parm);
+	WCN_DBG(FM_NTC | MAIN, "bridge powerup(%u) ret=%d\n", freq100k, ret);
+	if (ret < 0)
+		return ret;
+	ret = fm_tune(g_fm, &parm);
+	WCN_DBG(FM_NTC | MAIN, "bridge tune ret=%d\n", ret);
+	return ret;
+}
+
+int me173x_fm_powerdown_bridge(void)
+{
+	if (!g_fm)
+		return -ENODEV;
+	fm_powerdown(g_fm);
+	return fm_close(g_fm);
+}
 //proc file entry
 static struct proc_dir_entry *g_fm_proc = NULL;
 
@@ -1343,7 +1378,7 @@ int me173x_fm_stack_init(void)
     //register fm device to platform bus
     ret = platform_device_register(&mt_fm_device);
 
-    if (ret) {
+    if (ret && ret != -EEXIST) {
         return ret;
     }
 
@@ -1361,6 +1396,7 @@ int me173x_fm_stack_init(void)
 void me173x_fm_stack_exit(void)
 {
     platform_driver_unregister(&mt_fm_dev_drv);
+    platform_device_unregister(&mt_fm_device);
     fm_env_destroy();
 }
 

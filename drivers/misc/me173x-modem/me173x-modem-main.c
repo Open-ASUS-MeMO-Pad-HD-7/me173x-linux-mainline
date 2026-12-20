@@ -2228,6 +2228,8 @@ out_fw:
 #define ME173X_STAGE_SDIO_XCH	(1 << 5)
 #define ME173X_STAGE_UART_PATCH	(1 << 6)
 #define ME173X_STAGE_BT		(1 << 7)
+#define ME173X_STAGE_GPS	(1 << 8)
+#define ME173X_STAGE_FM		(1 << 9)
 
 static int stage_mask = -1;
 module_param(stage_mask, int, 0644);
@@ -3029,6 +3031,32 @@ static int me173x_wmt_reg_write(u32 addr, u32 val, u32 mask)
 
 extern int me173x_fm_stack_init(void);
 extern void me173x_fm_stack_exit(void);
+extern int me173x_fm_powerup_tune(unsigned int freq100k);
+extern int me173x_fm_powerdown_bridge(void);
+
+static unsigned int fm_tune_freq;
+static int me173x_fm_tune_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int f;
+	int ret;
+
+	ret = kstrtouint(val, 0, &f);
+	if (ret)
+		return ret;
+	if (f)
+		ret = me173x_fm_powerup_tune(f);
+	else
+		ret = me173x_fm_powerdown_bridge();
+	fm_tune_freq = f;
+	me173x_log("fm_tune %u ret=%d\n", f, ret);
+	return ret;
+}
+static const struct kernel_param_ops me173x_fm_tune_ops = {
+	.set = me173x_fm_tune_set,
+	.get = param_get_uint,
+};
+module_param_cb(fm_tune, &me173x_fm_tune_ops, &fm_tune_freq, 0644);
+MODULE_PARM_DESC(fm_tune, "Tune FM to this frequency in 100 kHz units (0 = power down)");
 
 static struct v4l2_device g_fm_v4l2_dev;
 static struct video_device *g_fm_vdev;
@@ -3090,7 +3118,10 @@ static int me173x_fm_s_frequency(struct file *file, void *priv,
 	    f->frequency > ME173X_FM_FREQ_MAX)
 		return -EINVAL;
 	g_fm_freq = f->frequency;
-	/* TODO(fm): tune command over STP type 1 */
+	/* V4L2 radio frequencies are in 62.5 Hz units: 87.5 MHz =
+	 * 1400000, i.e. 100 kHz = 1600 units.
+	 */
+	me173x_fm_powerup_tune(f->frequency / 1600);
 	return 0;
 }
 
@@ -3375,8 +3406,16 @@ static int me173x_pci_probe(struct pci_dev *pdev,
 		me173x_log("Wi-Fi function present (cfg80211 TODO)\n");
 		return -ENODEV;
 	case 0x0003:
+		if (!me173x_stage_on(ME173X_STAGE_GPS)) {
+			me173x_log("GPS probe skipped by stage mask\n");
+			return 0;
+		}
 		return me173x_gps_probe_pci(pdev);
 	case 0x0004:
+		if (!me173x_stage_on(ME173X_STAGE_FM)) {
+			me173x_log("FM probe skipped by stage mask\n");
+			return 0;
+		}
 		return me173x_fm_probe_pci(pdev);
 	default:
 		return -ENODEV;

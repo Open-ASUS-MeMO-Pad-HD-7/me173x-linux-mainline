@@ -133,3 +133,26 @@ halts during HCI init, so the patch version is not the cause.
    `hdev->open`/`close` in our driver).
 5. The BT core halt is not explained by this repo: BlueAngel, the only
    stack that worked with it, is proprietary and unavailable.
+
+## FM bring-up status (mainline port)
+
+The vendored FM stack now builds into `me173x_modem` and is initialised
+from the FM PCI probe (`me173x_fm_stack_init`).  A bridge
+(`me173x_fm_powerup_tune`, sysfs `fm_tune`) drives power-up and tuning.
+
+Verified on the tablet with BT and GPS skipped by `stage_mask`:
+
+- the chip's FM function turns on;
+- the FM ROM version reads as v1 and the v1 DSP patch/coeff are
+  downloaded over STP;
+- register scripts (FSPI writes) are executed by the DSP.
+
+Remaining failure: the final digital-init script polls chip register
+0x64 until bits 4:0 == 2 and never completes, so `mt6628_PowerUp`
+returns -FM_EFW.  Candidate causes to investigate next: the 32k RTC
+clock output (the vendor enables it at combo power-on and mainline has
+no equivalent), the analog block power/antenna configuration, or a
+patch/ROM mismatch.
+
+The stock FM char device (`/dev/fm`, major 193) is created by the stack
+but udev has no class for it; node has to be made manually if needed.

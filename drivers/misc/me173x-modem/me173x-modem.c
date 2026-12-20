@@ -1790,8 +1790,16 @@ static int me173x_modem_work(void *data)
 
 	if (me173x_stage_on(ME173X_STAGE_BT)) {
 		ret = pci_register_driver(&me173x_pci_driver);
-		if (!ret)
+		if (!ret) {
 			g_pci_registered = true;
+			/* Registration alone did not probe the already
+			 * enumerated virtual devices on this kernel;
+			 * drive the attach explicitly (same effect as
+			 * a bus rescan).
+			 */
+			ret = driver_attach(&me173x_pci_driver.driver);
+			dev_info(dev, "PCI driver_attach ret=%d\n", ret);
+		}
 		dev_info(dev, "PCI driver register ret=%d\n", ret);
 	}
 

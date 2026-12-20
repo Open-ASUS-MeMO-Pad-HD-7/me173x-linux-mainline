@@ -623,6 +623,8 @@ static void me173x_probe_pins(struct device *dev)
 	iounmap(gpio);
 }
 
+static unsigned int g_tx_pace_us;
+
 static void me173x_uart_putc(void __iomem *uart, u8 c)
 {
 	int n;
@@ -630,6 +632,8 @@ static void me173x_uart_putc(void __iomem *uart, u8 c)
 	for (n = 0; n < 20000; n++) {
 		if (readl(uart + 0x14) & 0x20) {	/* THRE */
 			writel(c, uart + 0x00);
+			if (g_tx_pace_us)
+				udelay(g_tx_pace_us);
 			return;
 		}
 		udelay(1);
@@ -701,6 +705,8 @@ struct me173x_uart_stp {
 	u8 expected_rxseq;	/* next rx seq we expect */
 	u8 retry_times;
 	u8 timeout_rxack;	/* rxack seen by the last timeout */
+	u8 raw_rx_count;	/* chip txseq guess for raw frames */
+	bool ack_auto_on;	/* patch download done, safe to ack */
 	bool inband_rst_set;
 	bool fullset;		/* reliable layer active (after SET_STP) */
 	bool ack_pending;
@@ -738,6 +744,13 @@ static int stp_baud = 4000000;
 module_param(stp_baud, int, 0644);
 MODULE_PARM_DESC(stp_baud, "STP UART baud rate after the patch is running");
 
+/* Ack raw chip frames with a running sequence guess (defined with its
+ * module_param below).
+ */
+static int ack_auto;
+static int ack_sweep;
+static int force_seq = -1;
+
 static int stp_debug;
 module_param(stp_debug, int, 0644);
 MODULE_PARM_DESC(stp_debug, "Log every STP frame with seq/ack");
@@ -745,6 +758,24 @@ MODULE_PARM_DESC(stp_debug, "Log every STP frame with seq/ack");
 static int rx_dump;
 module_param(rx_dump, int, 0644);
 MODULE_PARM_DESC(rx_dump, "Dump raw UART2 RX bytes in 16-byte lines");
+
+static unsigned long g_rx_loops;
+static int me173x_rx_status_get(char *buffer, const struct kernel_param *kp)
+{
+	u32 lsr = 0, iir = 0;
+
+	if (g_stp.uart) {
+		lsr = readl(g_stp.uart + 0x14);
+		iir = readl(g_stp.uart + 0x08);
+	}
+	return sprintf(buffer, "loops=%lu last_rx=%lu lsr=0x%x iir=0x%x\n",
+		       READ_ONCE(g_rx_loops), g_stp_last_rx, lsr, iir);
+}
+static const struct kernel_param_ops me173x_rx_status_ops = {
+	.get = me173x_rx_status_get,
+};
+module_param_cb(rx_status, &me173x_rx_status_ops, NULL, 0444);
+MODULE_PARM_DESC(rx_status, "RX thread heartbeat and UART status");
 
 static void me173x_stp_inband_reset(void);
 
@@ -792,6 +823,7 @@ static void me173x_stp_reset_state_locked(struct me173x_uart_stp *st)
 	st->expected_rxseq = 0;
 	st->retry_times = 0;
 	st->timeout_rxack = 7;
+	st->raw_rx_count = 0;
 	st->ack_pending = false;
 }
 
@@ -909,7 +941,7 @@ static int me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
 	crc = me173x_stp_crc16(payload, len);
 	mutex_lock(&g_stp_tx_lock);
 	spin_lock_irqsave(&g_stp_state_lock, flags);
-	seq = st->txseq;
+	seq = (force_seq >= 0) ? force_seq : st->txseq;
 	s = &st->slot[seq];
 	s->buf[0] = 0x80 | (seq << 3) | st->txack;
 	s->buf[1] = (type << 4) | ((len >> 8) & 0x0f);
@@ -919,9 +951,11 @@ static int me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
 	s->buf[4 + len] = crc & 0xff;
 	s->buf[5 + len] = crc >> 8;
 	s->len = 6 + len;
-	st->txseq = (seq + 1) & 7;
-	if (st->fullset)
-		st->winspace--;
+	if (force_seq < 0) {
+		st->txseq = (seq + 1) & 7;
+		if (st->fullset)
+			st->winspace--;
+	}
 	spin_unlock_irqrestore(&g_stp_state_lock, flags);
 
 	if (stp_debug)
@@ -1114,6 +1148,29 @@ static void me173x_stp_rx_frame(u8 type, u8 seq, u8 ack, const u8 *payload,
 	g_stp_last_rx = jiffies;
 	if (raw || type == ME173X_STP_TYPE_STP ||
 	    type == ME173X_STP_TYPE_INFO) {
+		if (stp_debug && raw)
+			me173x_log("STP RX raw type %u seq %u ack %u len %u\n",
+				   type, seq, ack, len);
+		if (raw && ack_sweep && g_stp.ack_auto_on &&
+		    type <= ME173X_STP_TYPE_WMT && mutex_trylock(&g_stp_tx_lock)) {
+			u8 v;
+
+			for (v = 0; v < 8; v++)
+				me173x_stp_write_ack(g_stp.uart, v);
+			mutex_unlock(&g_stp_tx_lock);
+		}
+		if (raw && ack_auto && g_stp.ack_auto_on &&
+		    type <= ME173X_STP_TYPE_WMT) {
+			spin_lock_irqsave(&g_stp_state_lock, flags);
+			g_stp.ack_pending = true;
+			g_stp.ack_val = g_stp.raw_rx_count;
+			g_stp.raw_rx_count = (g_stp.raw_rx_count + 1) & 7;
+			spin_unlock_irqrestore(&g_stp_state_lock, flags);
+			if (mutex_trylock(&g_stp_tx_lock)) {
+				me173x_stp_flush_ack(&g_stp);
+				mutex_unlock(&g_stp_tx_lock);
+			}
+		}
 		/* These carry no usable RX sequence, but their ack field
 		 * may still release our TX slots.
 		 */
@@ -1184,7 +1241,10 @@ static int me173x_stp_rx_thread(void *data)
 	bool oversized = false;
 
 	while (!READ_ONCE(g_rx_stop)) {
-		u32 lsr = readl(g_stp.uart + 0x14);
+		u32 lsr;
+
+		WRITE_ONCE(g_rx_loops, READ_ONCE(g_rx_loops) + 1);
+		lsr = readl(g_stp.uart + 0x14);
 
 		if (lsr & 0x02) {	/* RX FIFO overrun */
 			overruns++;
@@ -1335,6 +1395,7 @@ static int me173x_stp_rx_start(void __iomem *uart)
 	init_waitqueue_head(&g_stp.tx_wait);
 	INIT_DELAYED_WORK(&g_stp.tx_timeout, me173x_stp_tx_timeout_work);
 	WRITE_ONCE(g_stp.fullset, false);
+	WRITE_ONCE(g_stp.ack_auto_on, false);
 	me173x_stp_reset_state(&g_stp);
 	g_rx_stop = false;
 	g_stp_last_rx = jiffies;
@@ -1454,6 +1515,153 @@ static void me173x_stp_inband_reset(void)
 	spin_unlock_irqrestore(&g_stp_state_lock, flags);
 	me173x_log("STP inband reset: no response from firmware\n");
 }
+
+module_param(ack_auto, int, 0644);
+MODULE_PARM_DESC(ack_auto, "Ack raw chip frames with a running sequence guess");
+
+module_param(ack_sweep, int, 0644);
+MODULE_PARM_DESC(ack_sweep, "Ack raw chip frames with all 8 sequence values");
+
+module_param(force_seq, int, 0644);
+MODULE_PARM_DESC(force_seq, "Send the next frames with this STP seq (-1 = normal)");
+
+static void me173x_uart_set_baud(void __iomem *uart, unsigned int baud);
+
+static unsigned int tx_pace_us;
+static int me173x_tx_pace_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret = kstrtouint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	WRITE_ONCE(g_tx_pace_us, v);
+	tx_pace_us = v;
+	return 0;
+}
+static const struct kernel_param_ops me173x_tx_pace_ops = {
+	.set = me173x_tx_pace_set,
+	.get = param_get_uint,
+};
+module_param_cb(tx_pace_us, &me173x_tx_pace_ops, &tx_pace_us, 0644);
+MODULE_PARM_DESC(tx_pace_us, "Microseconds between UART TX bytes");
+
+static int uart_baud_now;
+static int me173x_uart_baud_now_set(const char *val,
+				   const struct kernel_param *kp)
+{
+	int ret = kstrtoint(val, 0, &uart_baud_now);
+
+	if (ret)
+		return ret;
+	if (uart_baud_now > 0 && g_stp.uart) {
+		me173x_uart_set_baud(g_stp.uart, uart_baud_now);
+		me173x_log("UART2 baud set to %d from sysfs\n", uart_baud_now);
+	}
+	return 0;
+}
+static const struct kernel_param_ops me173x_uart_baud_now_ops = {
+	.set = me173x_uart_baud_now_set,
+	.get = param_get_int,
+};
+module_param_cb(uart_baud_now, &me173x_uart_baud_now_ops, &uart_baud_now, 0644);
+MODULE_PARM_DESC(uart_baud_now, "Set the UART2 baud rate immediately");
+
+static char hci_raw[128] = "";
+static int me173x_hci_raw_set(const char *val, const struct kernel_param *kp)
+{
+	u8 buf[64];
+	unsigned int len = 0;
+	const char *p = val;
+	int ret;
+
+	strscpy(hci_raw, val, sizeof(hci_raw));
+	while (p && *p && len < sizeof(buf)) {
+		unsigned int v;
+
+		ret = sscanf(p, "%x", &v);
+		if (ret != 1)
+			break;
+		buf[len++] = v;
+		p = strchr(p, ' ');
+		if (p)
+			p++;
+	}
+	if (!len)
+		return -EINVAL;
+	me173x_log("hci_raw TX len %u %*ph\n", len, len, buf);
+	me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_BT, buf, len);
+	return 0;
+}
+static const struct kernel_param_ops me173x_hci_raw_ops = {
+	.set = me173x_hci_raw_set,
+	.get = param_get_charp,
+};
+module_param_cb(hci_raw, &me173x_hci_raw_ops, &hci_raw, 0644);
+MODULE_PARM_DESC(hci_raw, "Send raw HCI bytes through STP, e.g. '01 10 00'");
+
+static char uart_raw[128] = "";
+static int me173x_uart_raw_set(const char *val, const struct kernel_param *kp)
+{
+	u8 buf[64];
+	unsigned int len = 0;
+	const char *p = val;
+
+	strscpy(uart_raw, val, sizeof(uart_raw));
+	while (p && *p && len < sizeof(buf)) {
+		unsigned int v;
+
+		if (sscanf(p, "%x", &v) != 1)
+			break;
+		buf[len++] = v;
+		p = strchr(p, ' ');
+		if (p)
+			p++;
+	}
+	if (!len)
+		return -EINVAL;
+	mutex_lock(&g_stp_tx_lock);
+	if (g_stp.uart) {
+		me173x_log("uart_raw TX %*ph\n", len, buf);
+		me173x_stp_write(g_stp.uart, buf, len);
+	}
+	mutex_unlock(&g_stp_tx_lock);
+	return 0;
+}
+static const struct kernel_param_ops me173x_uart_raw_ops = {
+	.set = me173x_uart_raw_set,
+	.get = param_get_charp,
+};
+module_param_cb(uart_raw, &me173x_uart_raw_ops, &uart_raw, 0644);
+MODULE_PARM_DESC(uart_raw, "Write raw bytes to the STP UART, e.g. 'ff'");
+
+static int send_ack;
+static int me173x_send_ack_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	int ret = kstrtoint(val, 0, &send_ack);
+
+	if (ret)
+		return ret;
+	if (send_ack < 0)
+		return 0;
+	mutex_lock(&g_stp_tx_lock);
+	if (g_stp.uart) {
+		me173x_log("sending bare ACK ack=%d\n", send_ack);
+		me173x_stp_write_ack(g_stp.uart, send_ack & 7);
+	}
+	mutex_unlock(&g_stp_tx_lock);
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	g_stp.ack_pending = false;
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+	return 0;
+}
+static const struct kernel_param_ops me173x_send_ack_ops = {
+	.set = me173x_send_ack_set,
+	.get = param_get_int,
+};
+module_param_cb(send_ack, &me173x_send_ack_ops, &send_ack, 0644);
+MODULE_PARM_DESC(send_ack, "Write N to send a bare STP ACK with ack=N");
 
 static int stp_resync;
 static int me173x_stp_resync_set(const char *val,
@@ -1617,8 +1825,15 @@ static const u8 me173x_patch_address_evt[] = {
 static const u8 me173x_patch_frag_evt[] = { 0x02, 0x01, 0x01, 0x00, 0x00 };
 
 static void me173x_combo_reset(struct device *dev);
-/* Defined with its module_param below, needed earlier here. */
+/* Defined with their module_param below, needed earlier here. */
 static int reset_per_seg;
+static int do_set_stp;
+static int tx_delay_ms;
+static int broken_commands;
+
+static int no_le;
+module_param(no_le, int, 0644);
+MODULE_PARM_DESC(no_le, "Hide LE support from the HCI core");
 
 static int me173x_uart_patch_download(struct device *dev,
 				      void __iomem *uart)
@@ -1810,15 +2025,18 @@ out_fw:
 	me173x_stp_reset_state(st);
 	me173x_log("UART patch: baud switched to %d\n", stp_baud);
 
-	ret = me173x_uart_wmt_xchg(dev, st, set_stp_cmd,
-				   sizeof(set_stp_cmd),
-				   set_stp_evt, sizeof(set_stp_evt), 2000);
-	if (ret < 0)
-		return ret;
-	me173x_log("UART patch: STP mode set\n");
-	me173x_stp_set_fullset(true);
-	/* The chip needs a moment to switch its STP mechanism. */
-	mdelay(30);
+	if (do_set_stp) {
+		ret = me173x_uart_wmt_xchg(dev, st, set_stp_cmd,
+					   sizeof(set_stp_cmd),
+					   set_stp_evt, sizeof(set_stp_evt),
+					   2000);
+		if (ret < 0)
+			return ret;
+		me173x_log("UART patch: STP mode set\n");
+		me173x_stp_set_fullset(true);
+		/* The chip needs a moment to switch its STP mechanism. */
+		mdelay(30);
+	}
 
 
 	/* Accept either STP options report (default 0x11 or UART
@@ -1830,6 +2048,7 @@ out_fw:
 	if (ret < 0)
 		return ret;
 	me173x_log("UART patch: STP UART mode set, chip ready\n");
+	WRITE_ONCE(g_stp.ack_auto_on, true);
 	return 0;
 }
 
@@ -1862,6 +2081,10 @@ static bool me173x_stage_on(int bit)
 {
 	return stage_mask < 0 || (stage_mask & bit);
 }
+
+static int do_set_stp;
+module_param(do_set_stp, int, 0644);
+MODULE_PARM_DESC(do_set_stp, "Send SET_STP and switch to fullset mode (kills the BT core on this firmware)");
 
 static int reset_per_seg;
 module_param(reset_per_seg, int, 0644);
@@ -2354,8 +2577,14 @@ static int open_resync;
 module_param(open_resync, int, 0644);
 MODULE_PARM_DESC(open_resync, "Send the STP inband resync in hdev->open");
 
+static int open_delay_ms;
+module_param(open_delay_ms, int, 0644);
+MODULE_PARM_DESC(open_delay_ms, "Delay in hdev->open before the HCI Reset");
+
 static int me173x_bt_open(struct hci_dev *hdev)
 {
+	if (open_delay_ms)
+		msleep(open_delay_ms);
 	if (open_resync) {
 		me173x_stp_inband_reset();
 		me173x_stp_wait_quiet(100, 600);
@@ -2429,6 +2658,8 @@ static int me173x_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
 		kfree_skb(skb);
 		return -ENOMEM;
 	}
+	if (tx_delay_ms)
+		msleep(tx_delay_ms);
 	payload[0] = type;
 	memcpy(payload + 1, skb->data, skb->len);
 	if (stp_debug)
@@ -2523,6 +2754,18 @@ static int me173x_nvram_find_block(unsigned int *block)
 	}
 	return -ENOENT;
 }
+
+static int tx_delay_ms;
+module_param(tx_delay_ms, int, 0644);
+MODULE_PARM_DESC(tx_delay_ms, "Delay before each HCI frame sent to the chip");
+
+static int broken_commands;
+module_param(broken_commands, int, 0644);
+MODULE_PARM_DESC(broken_commands, "Set HCI_QUIRK_BROKEN_LOCAL_COMMANDS");
+
+static int broken_stored_key = 1;
+module_param(broken_stored_key, int, 0644);
+MODULE_PARM_DESC(broken_stored_key, "Set HCI_QUIRK_BROKEN_STORED_LINK_KEY");
 
 static int bt_set_addr = 1;
 module_param(bt_set_addr, int, 0644);
@@ -2894,6 +3137,21 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 	 * stage fails and no mgmt index is ever created.
 	 */
 	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
+	/* The firmware stops answering right after Delete Stored Link
+	 * Key; the command is redundant, so skip it.
+	 */
+	if (broken_stored_key)
+		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_STORED_LINK_KEY);
+	if (broken_commands)
+		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LOCAL_COMMANDS);
+	if (no_le) {
+		/* The MT6628's LE support is a bolt-on; the vendor
+		 * Android stack never used it and the firmware halts
+		 * during the LE init commands.
+		 */
+		hdev->features[0][4] &= ~LMP_LE;
+		hdev->features[1][4] &= ~LMP_LE;
+	}
 
 	ret = hci_register_dev(hdev);
 	me173x_log("hci_register_dev ret=%d\n", ret);

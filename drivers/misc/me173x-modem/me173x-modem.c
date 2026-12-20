@@ -808,9 +808,9 @@ static int me173x_uart_patch_download(struct device *dev,
 				goto out_fw;
 			}
 			pkt[0] = 0x01;
-			pkt[1] = len & 0xff;
-			pkt[2] = (len >> 8) & 0xff;
-			pkt[3] = 0x00;
+			pkt[1] = 0x01;
+			pkt[2] = len & 0xff;
+			pkt[3] = (len >> 8) & 0xff;
 			pkt[4] = (off + frag_len >= body_len) ? 3 :
 				 (frag_no == 0 ? 1 : 2);
 			memcpy(pkt + 5, body + off, frag_len);

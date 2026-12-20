@@ -1833,11 +1833,23 @@ static int me173x_gps_probe_pci(struct pci_dev *pdev)
 	me173x_gps_pins(true);
 	/* Chip-side GPS sync pin mux: 0x80050078 bits 30:28 = 1. */
 	me173x_wmt_reg_write(0x80050078, 1u << 28, 7u << 28);
+	me173x_wmt_func_ctrl(ME173X_WMT_DRV_GPS, false);
+	mdelay(100);
 	ret = me173x_wmt_func_ctrl(ME173X_WMT_DRV_GPS, true);
 	if (ret) {
 		me173x_log("GPS func on failed %d\n", ret);
 		me173x_gps_pins(false);
 		return ret;
+	}
+	/* Kick the GPS DSP with a hot start and let it talk; RX is
+	 * logged in the proc log even before the tty is opened.
+	 */
+	{
+		static const u8 hot[] = "$PMTK010,002*2D\r\n";
+
+		me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_GPS,
+				      hot, sizeof(hot) - 1);
+		mdelay(300);
 	}
 
 	tty_port_init(&g_gps_port);

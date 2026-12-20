@@ -896,6 +896,35 @@ out_fw:
 	 */
 	st.seq = 0;
 	st.ack = 0;
+	/* Drain whatever the chip emits while booting (up to 2s of
+	 * quiet), then set STP mode before baud negotiation.
+	 */
+	{
+		u8 payload[256];
+		u8 type;
+		int l2, n;
+
+		for (n = 0; n < 32; n++) {
+			memset(payload, 0, sizeof(payload));
+			l2 = me173x_uart_stp_recv(&st, payload,
+						  sizeof(payload),
+						  &type, 700);
+			if (l2 == -ETIMEDOUT)
+				break;
+			if (l2 == -EOVERFLOW)
+				continue;
+			if (l2 < 0)
+				break;
+			dev_info(dev, "UART post-reset frame type %u len %d: %*ph\n",
+				 type, l2, (int)min_t(int, l2, 64), payload);
+		}
+	}
+	ret = me173x_uart_wmt_xchg(dev, &st, set_stp_cmd,
+				   sizeof(set_stp_cmd),
+				   set_stp_evt, sizeof(set_stp_evt), 2000);
+	if (ret < 0)
+		return ret;
+	dev_info(dev, "UART patch: STP mode set at 115200\n");
 	ret = me173x_uart_wmt_xchg(dev, &st, query_baud_cmd,
 				   sizeof(query_baud_cmd),
 				   query_baud_evt_115200,

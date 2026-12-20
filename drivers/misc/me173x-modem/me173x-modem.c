@@ -1194,6 +1194,22 @@ out_fw:
 	 * quiet), then set STP mode before baud negotiation.
 	 */
 	me173x_stp_wait_quiet(700, 3000);
+	ret = me173x_uart_wmt_xchg(dev, st, set_stp_cmd,
+				   sizeof(set_stp_cmd),
+				   set_stp_evt, sizeof(set_stp_evt), 2000);
+	if (ret < 0)
+		return ret;
+	mdelay(10);
+	/* Accept either STP options report (default 0x11 or UART
+	 * 0x01680EDF) and log it via the event dump.
+	 */
+	ret = me173x_uart_wmt_xchg(dev, st, query_stp_cmd,
+				   sizeof(query_stp_cmd),
+				   NULL, 0, 2000);
+	if (ret < 0)
+		return ret;
+	st->seq = 0;
+	st->ack = 0;
 	ret = me173x_uart_wmt_xchg(dev, st, set_baud_cmd,
 				   sizeof(set_baud_cmd),
 				   set_baud_evt, sizeof(set_baud_evt), 2000);
@@ -1204,23 +1220,6 @@ out_fw:
 	st->seq = 0;
 	st->ack = 0;
 	me173x_log("UART patch: baud switched to 4000000\n");
-
-	ret = me173x_uart_wmt_xchg(dev, st, set_stp_cmd,
-				   sizeof(set_stp_cmd),
-				   set_stp_evt, sizeof(set_stp_evt), 2000);
-	if (ret < 0)
-		return ret;
-	me173x_log("UART patch: STP mode set\n");
-
-
-	/* Accept either STP options report (default 0x11 or UART
-	 * 0x01680EDF) and log it above via the evt dump.
-	 */
-	ret = me173x_uart_wmt_xchg(dev, st, query_stp_cmd,
-				   sizeof(query_stp_cmd),
-				   NULL, 0, 2000);
-	if (ret < 0)
-		return ret;
 	me173x_log("UART patch: STP UART mode set, chip ready\n");
 	return 0;
 }
@@ -2086,7 +2085,21 @@ static int me173x_fm_probe_pci(struct pci_dev *pdev)
 	int ret;
 
 	mutex_init(&g_fm_lock);
-	ret = me173x_wmt_func_ctrl(ME173X_WMT_DRV_FM, true);
+	/* The FM core can stay unresponsive after the patch reset;
+	 * cycle it off/on and retry before giving up.
+	 */
+	me173x_wmt_func_ctrl(ME173X_WMT_DRV_FM, false);
+	mdelay(100);
+	{
+		int tries;
+
+		for (tries = 0; tries < 3; tries++) {
+			ret = me173x_wmt_func_ctrl(ME173X_WMT_DRV_FM, true);
+			if (!ret)
+				break;
+			mdelay(200);
+		}
+	}
 	if (ret) {
 		me173x_log("FM func on failed %d\n", ret);
 		return ret;

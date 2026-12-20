@@ -810,6 +810,13 @@ static int me173x_uart_patch_download(struct device *dev,
 
 		memcpy(pcmd, me173x_patch_p_address_cmd, sizeof(pcmd));
 		memcpy(pcmd + 12, fw->data + 24, 4);
+		/* The launcher extracts the download seq from the low
+		 * nibble of patchVer byte 0 and zeroes that byte before
+		 * passing the remaining three as the load address
+		 * (0x00085000 for both e2 segments).  Sending the raw
+		 * odd address (0x85021) makes the chip abort on jump.
+		 */
+		pcmd[12] = 0;
 		dev_info(dev, "UART patch %s: addr=%*ph body=%u\n",
 			 patch_names[pi], 4, fw->data + 24, body_len);
 		ret = me173x_uart_wmt_xchg(dev, &st, pcmd, sizeof(pcmd),

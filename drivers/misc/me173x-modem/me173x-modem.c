@@ -1731,20 +1731,15 @@ static void me173x_gps_tty_close(struct tty_struct *tty, struct file *filp)
 static ssize_t me173x_gps_tty_write(struct tty_struct *tty, const u8 *buf,
 				    size_t count)
 {
-	u8 *data;
-	int ret;
+	/* tty core passes a kernel buffer here - no copy_from_user. */
+	me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_GPS, buf, count);
+	return count;
+}
 
-	data = kmalloc(count, GFP_KERNEL);
-	if (!data)
-		return -ENOMEM;
-	if (copy_from_user(data, buf, count)) {
-		kfree(data);
-		return -EFAULT;
-	}
-	me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_GPS, data, count);
-	kfree(data);
-	ret = count;
-	return ret;
+static void me173x_gps_tty_set_termios(struct tty_struct *tty,
+				       const struct ktermios *old)
+{
+	/* No hardware termios: the STP link has its own framing. */
 }
 
 static unsigned int me173x_gps_tty_write_room(struct tty_struct *tty)
@@ -1757,6 +1752,7 @@ static const struct tty_operations me173x_gps_tty_ops = {
 	.close = me173x_gps_tty_close,
 	.write = me173x_gps_tty_write,
 	.write_room = me173x_gps_tty_write_room,
+	.set_termios = me173x_gps_tty_set_termios,
 };
 
 /* WMT SET_REG write (opcode 8, op=1 write, type=1 reg), 1 register. */

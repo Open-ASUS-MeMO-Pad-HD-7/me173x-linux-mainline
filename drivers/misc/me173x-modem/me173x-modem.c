@@ -647,7 +647,7 @@ static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 			return;
 		if (data[0] < 0x01 || data[0] > 0x04)
 			return;
-		pr_info("me173x-modem: BT RX type=%u len=%u %*ph\n", data[0],
+		pr_debug("me173x-modem: BT RX type=%u len=%u %*ph\n", data[0],
 			len - 1, (int)min_t(unsigned int, len - 1, 32),
 			data + 1);
 		skb = bt_skb_alloc(len - 1, GFP_ATOMIC);
@@ -1647,7 +1647,7 @@ static int me173x_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
 	}
 	payload[0] = type;
 	memcpy(payload + 1, skb->data, skb->len);
-	pr_info("me173x-modem: BT TX type=%u len=%u %*ph\n", type,
+	pr_debug("me173x-modem: BT TX type=%u len=%u %*ph\n", type,
 		skb->len, (int)min_t(unsigned int, skb->len, 16), skb->data);
 	me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_BT, payload,
 			      skb->len + 1);

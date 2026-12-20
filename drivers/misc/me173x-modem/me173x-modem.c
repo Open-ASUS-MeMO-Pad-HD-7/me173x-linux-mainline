@@ -563,6 +563,26 @@ static void me173x_uart_send_stp(void __iomem *uart, const u8 *payload,
 #define ME173X_UART2_BASE	0x11008000
 #define ME173X_UART2_CLK_BIT	23	/* MT_CG_PERI0_UART1 */
 
+/* Bring-up stages, gated by the stage_mask module parameter so a
+ * wedging step can be isolated without recompiling.  -1 runs all.
+ */
+#define ME173X_STAGE_PERI	(1 << 0)
+#define ME173X_STAGE_GPIO	(1 << 1)
+#define ME173X_STAGE_UART	(1 << 2)
+#define ME173X_STAGE_SDIO_DUMP	(1 << 3)
+#define ME173X_STAGE_SDIO_EN	(1 << 4)
+#define ME173X_STAGE_SDIO_XCH	(1 << 5)
+
+static int stage_mask = -1;
+module_param(stage_mask, int, 0644);
+MODULE_PARM_DESC(stage_mask,
+		 "Bitmask of bring-up stages to run: 1=PERI gate, 2=GPIO mux, 4=UART init/listen/sweep TX, 8=SDIO dump, 16=SDIO enable, 32=STP exchanges (default -1 = all)");
+
+static bool me173x_stage_on(int bit)
+{
+	return stage_mask < 0 || (stage_mask & bit);
+}
+
 static int combo_reset;
 module_param(combo_reset, int, 0644);
 MODULE_PARM_DESC(combo_reset, "Pulse the MT6628 reset GPIO before bring-up");
@@ -631,6 +651,7 @@ static void me173x_uart_probe(struct device *dev)
 	u32 sta;
 	int got;
 
+	if (me173x_stage_on(ME173X_STAGE_PERI)) {
 	peri = ioremap(ME173X_PERI_BASE, 0x100);
 	if (!peri) {
 		dev_info(dev, "peri ioremap failed\n");
@@ -641,7 +662,9 @@ static void me173x_uart_probe(struct device *dev)
 	dev_info(dev, "UART2 clk: STA 0x%08x -> 0x%08x\n", sta,
 		 readl(peri + ME173X_PERI_PDN0_STA));
 	iounmap(peri);
+	}
 
+	if (me173x_stage_on(ME173X_STAGE_GPIO)) {
 	gpio = ioremap(ME173X_GPIO_BASE, ME173X_GPIO_SIZE);
 	if (!gpio) {
 		dev_info(dev, "gpio ioremap failed\n");
@@ -674,7 +697,9 @@ static void me173x_uart_probe(struct device *dev)
 		 readw(gpio + GP_WORD_OFF(0x000, 69)),
 		 readw(gpio + GP_WORD_OFF(0x800, 69)));
 	iounmap(gpio);
+	}
 
+	if (me173x_stage_on(ME173X_STAGE_UART)) {
 	uart = ioremap(ME173X_UART2_BASE, 0x400);
 	if (!uart) {
 		dev_info(dev, "uart2 ioremap failed\n");
@@ -752,7 +777,7 @@ static void me173x_uart_probe(struct device *dev)
 		}
 	}
 }
-
+	}
 
 static void me173x_dump_card_ids(struct device *dev)
 {
@@ -1028,8 +1053,14 @@ static int me173x_modem_work(void *data)
 	if (kthread_should_stop())
 		goto out;
 
-	me173x_dump_card_ids(dev);
-	me173x_probe_pins(dev);
+	if (me173x_stage_on(ME173X_STAGE_SDIO_DUMP)) {
+		me173x_dump_card_ids(dev);
+		me173x_probe_pins(dev);
+	}
+
+	if (!me173x_stage_on(ME173X_STAGE_SDIO_EN) &&
+	    !me173x_stage_on(ME173X_STAGE_SDIO_XCH))
+		goto out;
 	ret = me173x_sdio_enable_func1();
 	if (ret)
 		ret = me173x_enable_func1_raw(dev);
@@ -1041,6 +1072,9 @@ static int me173x_modem_work(void *data)
 	dev_info(dev, "fn%u CCIR=0x%08x\n", ME173X_SDIO_FN, reg);
 
 	if (kthread_should_stop())
+		goto out;
+
+	if (!me173x_stage_on(ME173X_STAGE_SDIO_XCH))
 		goto out;
 
 	ret = me173x_hif_own_acquire(dev);
@@ -1074,6 +1108,7 @@ static int me173x_modem_work(void *data)
 
 	me173x_hif_own_release(dev);
 
+	if (me173x_stage_on(ME173X_STAGE_SDIO_XCH)) {
 	ret = request_firmware(&fw, ME173X_MODEM_FW_PATCH, dev);
 	if (ret) {
 		dev_err(dev, "request_firmware(%s) failed %d\n",
@@ -1082,6 +1117,7 @@ static int me173x_modem_work(void *data)
 		dev_info(dev, "firmware %s: %zu bytes, head %8ph\n",
 			 ME173X_MODEM_FW_PATCH, fw->size, fw->data);
 		release_firmware(fw);
+	}
 	}
 
 out:

@@ -1748,8 +1748,16 @@ static int me173x_bt_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 {
 	struct sk_buff *skb;
 
+	u8 param[6];
+	int i;
+
+	/* Vendor command takes the address MSB first (stock sends
+	 * {... 06 00 55 66 77 88 00} for 00:88:77:66:55:00).
+	 */
+	for (i = 0; i < 6; i++)
+		param[i] = bdaddr->b[5 - i];
 	skb = __hci_cmd_sync(hdev, ME173X_HCI_OP_MTK_SET_BDADDR, 6,
-			     bdaddr, HCI_INIT_TIMEOUT);
+			     param, HCI_INIT_TIMEOUT);
 	if (IS_ERR(skb)) {
 		int ret = PTR_ERR(skb);
 

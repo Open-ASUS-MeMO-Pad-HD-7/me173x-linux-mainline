@@ -1681,6 +1681,11 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 	hdev->setup = me173x_bt_setup;
 	/* TODO(nvram): real BD address comes from chip NVRAM. */
 	memcpy(hdev->public_addr.b, bdaddr, sizeof(bdaddr));
+	/* This firmware returns Unknown Command for Read Local
+	 * Extended Features page >= 2; without the quirk the init
+	 * stage fails and no mgmt index is ever created.
+	 */
+	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
 
 	ret = hci_register_dev(hdev);
 	dev_info(&pdev->dev, "hci_register_dev ret=%d\n", ret);

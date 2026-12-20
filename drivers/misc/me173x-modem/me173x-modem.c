@@ -1716,6 +1716,10 @@ static void me173x_gps_pins(bool on)
 		 on ? "mux" : "gpio", on ? "high" : "low");
 }
 
+static const struct tty_port_operations me173x_gps_port_ops = {
+	/* No carrier or hardware handshake on the STP link. */
+};
+
 static int me173x_gps_tty_open(struct tty_struct *tty, struct file *filp)
 {
 	g_gps_tty_struct = tty;
@@ -1790,6 +1794,7 @@ static int me173x_gps_probe_pci(struct pci_dev *pdev)
 	}
 
 	tty_port_init(&g_gps_port);
+	g_gps_port.ops = &me173x_gps_port_ops;
 	g_gps_tty_driver = tty_alloc_driver(1, TTY_DRIVER_DYNAMIC_DEV);
 	if (IS_ERR(g_gps_tty_driver)) {
 		ret = PTR_ERR(g_gps_tty_driver);

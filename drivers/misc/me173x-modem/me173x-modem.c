@@ -757,6 +757,28 @@ static void me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
 	mutex_unlock(&g_stp_tx_lock);
 }
 
+/* Stock stp_send_ack(): a bare 4-byte header, seq 0, ack = the
+ * sequence number just received.  The peer's TX window is only
+ * released when these arrive.
+ */
+static void me173x_stp_send_ack(u8 seq)
+{
+	u8 h[4];
+	unsigned int k;
+
+	if (!g_stp.uart)
+		return;
+	h[0] = 0x80 | seq;
+	h[1] = 0x00;
+	h[2] = 0x00;
+	h[3] = (h[0] + h[1] + h[2]) & 0xff;
+	if (!mutex_trylock(&g_stp_tx_lock))
+		return;
+	for (k = 0; k < 4; k++)
+		me173x_uart_putc(g_stp.uart, h[k]);
+	mutex_unlock(&g_stp_tx_lock);
+}
+
 static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 {
 	g_stp_last_rx = jiffies;
@@ -904,11 +926,11 @@ static int me173x_stp_rx_start(void __iomem *uart)
 
 	g_stp.uart = uart;
 	g_stp.seq = 0;
-	/* Stock stp_rest_ctx_state(): txseq 0, txack 7, rxack 7
-	 * (7 = "nothing received yet", one before seq 0).
+	/* Empirically the chip accepts the first HCI Reset only
+	 * with ack 0 (stock's txack 7 leaves it unanswered here).
 	 */
-	g_stp.ack = 7;
-	g_stp_peer_ack = 7;
+	g_stp.ack = 0;
+	g_stp_peer_ack = 0;
 	init_completion(&g_stp_ack_done);
 	g_rx_stop = false;
 	g_stp_last_rx = jiffies;
@@ -989,7 +1011,7 @@ static void me173x_stp_inband_reset(void)
 	me173x_uart_putc(g_stp.uart, crc >> 8);
 	mutex_unlock(&g_stp_tx_lock);
 	g_stp.seq = 0;
-	g_stp.ack = 7;
+	g_stp.ack = 0;
 }
 
 static int stp_resync;
@@ -1308,7 +1330,7 @@ out_fw:
 	 * (vendor init_table_4/5).
 	 */
 	st->seq = 0;
-	st->ack = 7;
+	st->ack = 0;
 	/* Drain whatever the chip emits while booting (up to 2s of
 	 * quiet), then set STP mode before baud negotiation.
 	 */
@@ -1330,7 +1352,7 @@ out_fw:
 	me173x_uart_set_baud(uart, 4000000);
 	mdelay(200);
 	st->seq = 0;
-	st->ack = 7;
+	st->ack = 0;
 	me173x_log("UART patch: baud switched to 4000000\n");
 
 	ret = me173x_uart_wmt_xchg(dev, st, set_stp_cmd,

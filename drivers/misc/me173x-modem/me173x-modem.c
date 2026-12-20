@@ -686,6 +686,8 @@ struct me173x_stp_frame {
 };
 
 static struct me173x_uart_stp g_stp;
+/* Defined with its module_param later; used by the TX path. */
+static int stp_arq;
 static DEFINE_MUTEX(g_stp_tx_lock);
 static LIST_HEAD(g_wmt_rx_queue);
 static DEFINE_SPINLOCK(g_wmt_rx_lock);
@@ -693,6 +695,8 @@ static struct task_struct *g_rx_task;
 static struct completion g_rx_done;
 static bool g_rx_stop;
 static unsigned long g_stp_last_rx;
+static u8 g_stp_peer_ack;
+static struct completion g_stp_ack_done;
 static atomic_t g_stp_info_frames = ATOMIC_INIT(0);
 static atomic_t g_stp_other_frames = ATOMIC_INIT(0);
 static struct hci_dev *g_hci_dev;
@@ -713,12 +717,39 @@ static void me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
 	hdr[1] = (type << 4) | ((len >> 8) & 0x0f);
 	hdr[2] = len & 0xff;
 	hdr[3] = hdr[0] + hdr[1] + hdr[2];
+	/* Optional stop-and-wait: resend until the chip acknowledges
+	 * this seq in the ack field of any frame it sends.
+	 */
 	for (k = 0; k < 4; k++)
 		me173x_uart_putc(st->uart, hdr[k]);
 	for (k = 0; k < len; k++)
 		me173x_uart_putc(st->uart, payload[k]);
 	me173x_uart_putc(st->uart, crc & 0xff);
 	me173x_uart_putc(st->uart, crc >> 8);
+	if (stp_arq) {
+		int tries;
+
+		for (tries = 0; tries < 3; tries++) {
+			unsigned long left;
+
+			reinit_completion(&g_stp_ack_done);
+			if (READ_ONCE(g_stp_peer_ack) == st->seq)
+				break;
+			left = wait_for_completion_timeout(&g_stp_ack_done,
+							  msecs_to_jiffies(30));
+			if (left && READ_ONCE(g_stp_peer_ack) == st->seq)
+				break;
+			/* resend the same frame/seq */
+			for (k = 0; k < 4; k++)
+				me173x_uart_putc(st->uart, hdr[k]);
+			for (k = 0; k < len; k++)
+				me173x_uart_putc(st->uart, payload[k]);
+			me173x_uart_putc(st->uart, crc & 0xff);
+			me173x_uart_putc(st->uart, crc >> 8);
+		}
+		if (tries == 3)
+			me173x_log("STP TX seq %u unacked, continuing\n", st->seq);
+	}
 	if (type == ME173X_STP_TYPE_GPS)
 		me173x_log("GPS TX len %u seq %u ack %u\n", len,
 			   st->seq, st->ack);
@@ -832,6 +863,8 @@ static int me173x_stp_rx_thread(void *data)
 				if (hidx == 4) {
 					type = (hdr[1] >> 4) & 0xf;
 					g_stp.ack = (hdr[0] >> 3) & 7;
+					g_stp_peer_ack = hdr[0] & 7;
+					complete(&g_stp_ack_done);
 					frame_len = ((hdr[1] & 0xf) << 8) | hdr[2];
 					oversized = frame_len > ME173X_STP_MAX_FRAME;
 					if (oversized)
@@ -872,6 +905,8 @@ static int me173x_stp_rx_start(void __iomem *uart)
 	g_stp.uart = uart;
 	g_stp.seq = 0;
 	g_stp.ack = 0;
+	g_stp_peer_ack = 0;
+	init_completion(&g_stp_ack_done);
 	g_rx_stop = false;
 	g_stp_last_rx = jiffies;
 
@@ -917,6 +952,67 @@ static void me173x_stp_wait_quiet(unsigned int quiet_ms,
 
 static u8 g_wmt_last_evt[64];
 static int g_wmt_last_len;
+
+/* Vendor mtk_wcn_stp_inband_reset(): 8 x 0x7f resync pattern followed
+ * by an STP-task frame with a magic payload and its CRC16.  Used to
+ * bring host and firmware STP sequence state back in sync.
+ */
+static int use_inband_reset;
+module_param(use_inband_reset, int, 0644);
+MODULE_PARM_DESC(use_inband_reset, "Send the STP inband-resync packet after patch download");
+
+static void me173x_stp_inband_reset(void)
+{
+	static const u8 payload[] = {
+		0xc0, 0x01, 0xc0, 0xde, 0x3e, 0xd1, 0xa7, 0xef,
+	};
+	u16 crc = me173x_stp_crc16(payload, sizeof(payload));
+	u8 hdr[4];
+	unsigned int k;
+
+	hdr[0] = 0x80;
+	hdr[1] = (5 /* STP task */ << 4) | ((sizeof(payload) >> 8) & 0x0f);
+	hdr[2] = sizeof(payload) & 0xff;
+	hdr[3] = hdr[0] + hdr[1] + hdr[2];
+
+	mutex_lock(&g_stp_tx_lock);
+	for (k = 0; k < 8; k++)
+		me173x_uart_putc(g_stp.uart, 0x7f);
+	for (k = 0; k < 4; k++)
+		me173x_uart_putc(g_stp.uart, hdr[k]);
+	for (k = 0; k < sizeof(payload); k++)
+		me173x_uart_putc(g_stp.uart, payload[k]);
+	me173x_uart_putc(g_stp.uart, crc & 0xff);
+	me173x_uart_putc(g_stp.uart, crc >> 8);
+	mutex_unlock(&g_stp_tx_lock);
+	g_stp.seq = 0;
+	g_stp.ack = 0;
+}
+
+static int stp_resync;
+static int me173x_stp_resync_set(const char *val,
+				const struct kernel_param *kp)
+{
+	int ret = kstrtoint(val, 0, &stp_resync);
+
+	if (ret)
+		return ret;
+	if (stp_resync) {
+		me173x_stp_inband_reset();
+		me173x_log("STP resync requested by user, seq/ack reset\n");
+	}
+	return 0;
+}
+static const struct kernel_param_ops me173x_stp_resync_ops = {
+	.set = me173x_stp_resync_set,
+	.get = param_get_int,
+};
+module_param_cb(stp_resync, &me173x_stp_resync_ops, &stp_resync, 0644);
+MODULE_PARM_DESC(stp_resync, "Write 1 to send the STP inband resync packet");
+
+static int stp_arq;
+module_param(stp_arq, int, 0644);
+MODULE_PARM_DESC(stp_arq, "Retransmit STP frames until the chip acks the seq");
 
 static int me173x_uart_wmt_xchg(struct device *dev,
 				struct me173x_uart_stp *st,
@@ -1044,6 +1140,8 @@ static const u8 me173x_patch_address_evt[] = {
 static const u8 me173x_patch_frag_evt[] = { 0x02, 0x01, 0x01, 0x00, 0x00 };
 
 static void me173x_combo_reset(struct device *dev);
+/* Defined with its module_param below, needed earlier here. */
+static int reset_per_seg;
 
 static int me173x_uart_patch_download(struct device *dev,
 				      void __iomem *uart)
@@ -1172,17 +1270,35 @@ static int me173x_uart_patch_download(struct device *dev,
 		}
 		me173x_log("UART patch %s downloaded (%u frags)\n",
 			 patch_names[pi], frag_no);
+		if (reset_per_seg) {
+			/* Vendor source resets after every segment, but
+			 * on this chip that leaves the firmware aborting
+			 * (ABT dump) and the BT core dead.
+			 */
+			ret = me173x_uart_wmt_xchg(dev, st, reset_cmd,
+						   sizeof(reset_cmd),
+						   reset_evt, sizeof(reset_evt),
+						   2000);
+			if (!ret) {
+				me173x_log("UART patch: segment %u reset done\n",
+					   pi);
+				me173x_stp_wait_quiet(700, 3000);
+			}
+		}
 out_fw:
 		release_firmware(fw);
 		if (ret < 0)
 			return ret;
 	}
 
-	ret = me173x_uart_wmt_xchg(dev, st, reset_cmd, sizeof(reset_cmd),
-				   reset_evt, sizeof(reset_evt), 2000);
-	if (ret < 0)
-		return ret;
-	me173x_log("UART patch: chip reset done, firmware running\n");
+	if (!reset_per_seg) {
+		ret = me173x_uart_wmt_xchg(dev, st, reset_cmd, sizeof(reset_cmd),
+					   reset_evt, sizeof(reset_evt), 2000);
+		if (ret < 0)
+			return ret;
+		me173x_stp_wait_quiet(700, 3000);
+	}
+	me173x_log("UART patch: firmware running\n");
 
 	/* Firmware STP state starts fresh after reset.  Confirm the
 	 * 115200 link, switch to 4000000 baud, then set STP UART mode
@@ -1194,6 +1310,15 @@ out_fw:
 	 * quiet), then set STP mode before baud negotiation.
 	 */
 	me173x_stp_wait_quiet(700, 3000);
+	/* Resync STP sequence state with the firmware before the baud
+	 * switch; without it a single lost frame desyncs every later
+	 * exchange (BT HCI commands then time out).
+	 */
+	if (use_inband_reset) {
+		me173x_stp_inband_reset();
+		mdelay(50);
+		me173x_stp_wait_quiet(300, 1000);
+	}
 	ret = me173x_uart_wmt_xchg(dev, st, set_baud_cmd,
 				   sizeof(set_baud_cmd),
 				   set_baud_evt, sizeof(set_baud_evt), 2000);
@@ -1255,6 +1380,10 @@ static bool me173x_stage_on(int bit)
 	return stage_mask < 0 || (stage_mask & bit);
 }
 
+static int reset_per_seg;
+module_param(reset_per_seg, int, 0644);
+MODULE_PARM_DESC(reset_per_seg, "WMT-reset the chip after each patch segment");
+
 static int combo_reset;
 module_param(combo_reset, int, 0644);
 MODULE_PARM_DESC(combo_reset, "Pulse the MT6628 reset GPIO before bring-up");
@@ -1263,6 +1392,9 @@ module_param(start_delay_ms, int, 0644);
 MODULE_PARM_DESC(start_delay_ms,
 		 "Delay in ms before bring-up starts (avoids the boot IO storm)");
 
+static int combo_off_ms = 20;
+module_param(combo_off_ms, int, 0644);
+MODULE_PARM_DESC(combo_off_ms, "PMU/RST low time in ms during combo hw reset");
 static int combo_pmu = -1;
 module_param(combo_pmu, int, 0644);
 MODULE_PARM_DESC(combo_pmu, "Drive the MT6628 PMU enable GPIO (176) to this level");
@@ -1299,7 +1431,7 @@ static void me173x_combo_reset(struct device *dev)
 	CR_CLR(176);
 	CR_CLR(174);
 	CR_CLR(225);
-	mdelay(20);
+	mdelay(combo_off_ms > 0 ? combo_off_ms : 20);
 	CR_SET(176);
 	CR_SET(174);
 	mdelay(30);
@@ -1737,6 +1869,15 @@ static int me173x_wmt_func_ctrl(u8 drv_type, bool on)
 
 static int me173x_bt_open(struct hci_dev *hdev)
 {
+	/* The polled STP transport can drift out of sequence after the
+	 * boot-time init burst; resync with the firmware before the HCI
+	 * core sends its Reset, otherwise the reset times out.
+	 */
+	me173x_stp_inband_reset();
+	/* Wait for the firmware's resync event to settle before the
+	 * HCI core queues its Reset.
+	 */
+	me173x_stp_wait_quiet(100, 600);
 	return 0;
 }
 
@@ -1899,6 +2040,10 @@ static int me173x_nvram_find_block(unsigned int *block)
 	}
 	return -ENOENT;
 }
+
+static int bt_set_addr = 1;
+module_param(bt_set_addr, int, 0644);
+MODULE_PARM_DESC(bt_set_addr, "Program the NVRAM BT address into the controller");
 
 static void me173x_nvram_get_mac(bool bt, u8 out[6])
 {
@@ -2257,8 +2402,10 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 	/* The MT6628 boots with a default address; mark it invalid so
 	 * the HCI core programs public_addr through set_bdaddr.
 	 */
-	hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
-	hdev->set_bdaddr = me173x_bt_set_bdaddr;
+	if (bt_set_addr) {
+		hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
+		hdev->set_bdaddr = me173x_bt_set_bdaddr;
+	}
 	/* This firmware returns Unknown Command for Read Local
 	 * Extended Features page >= 2; without the quirk the init
 	 * stage fails and no mgmt index is ever created.

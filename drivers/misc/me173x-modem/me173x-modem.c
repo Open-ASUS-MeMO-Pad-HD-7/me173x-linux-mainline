@@ -41,6 +41,7 @@
 #include <linux/soc/mediatek/me173x-sdio.h>
 #include <linux/pci.h>
 #include <linux/proc_fs.h>
+#include <linux/vmalloc.h>
 #include <linux/uaccess.h>
 #include <linux/kfifo.h>
 #include <linux/tty.h>
@@ -135,6 +136,55 @@ static ssize_t me173x_log_read(struct file *file, char __user *ubuf,
 
 static const struct proc_ops me173x_log_proc_ops = {
 	.proc_read = me173x_log_read,
+	.proc_lseek = default_llseek,
+};
+
+/* ---- /proc/nvram ----
+ * Read-only view of the NVRAM partition (mmcblk0p3, backed by the
+ * PMT __NODL_NVRAM area).  No mount: the 5 MiB image is loaded once
+ * at module init and served with 0444 permissions.
+ */
+static u8 *g_nvram_buf;
+static size_t g_nvram_len;
+static struct proc_dir_entry *g_nvram_entry;
+
+static int me173x_nvram_load(void)
+{
+	const size_t cap = 5 * 1024 * 1024;
+	struct file *f;
+	loff_t pos = 0;
+	ssize_t n;
+
+	f = filp_open("/dev/mmcblk0p3", O_RDONLY | O_LARGEFILE, 0);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	g_nvram_buf = vmalloc(cap);
+	if (!g_nvram_buf) {
+		filp_close(f, NULL);
+		return -ENOMEM;
+	}
+	n = kernel_read(f, g_nvram_buf, cap, &pos);
+	filp_close(f, NULL);
+	if (n <= 0) {
+		vfree(g_nvram_buf);
+		g_nvram_buf = NULL;
+		return n ? (int)n : -EIO;
+	}
+	g_nvram_len = n;
+	return 0;
+}
+
+static ssize_t me173x_nvram_read(struct file *file, char __user *ubuf,
+				size_t count, loff_t *ppos)
+{
+	if (!g_nvram_buf)
+		return -EIO;
+	return simple_read_from_buffer(ubuf, count, ppos, g_nvram_buf,
+				       g_nvram_len);
+}
+
+static const struct proc_ops me173x_nvram_proc_ops = {
+	.proc_read = me173x_nvram_read,
 	.proc_lseek = default_llseek,
 };
 
@@ -2145,6 +2195,17 @@ static int __init me173x_modem_init(void)
 					&me173x_log_proc_ops);
 	if (!g_modem_log_entry)
 		return -ENOMEM;
+	{
+		int nv = me173x_nvram_load();
+
+		me173x_log("NVRAM load ret=%d len=%zu\n", nv, g_nvram_len);
+	}
+	g_nvram_entry = proc_create("nvram", 0444, NULL,
+				    &me173x_nvram_proc_ops);
+	if (!g_nvram_entry) {
+		proc_remove(g_modem_log_entry);
+		return -ENOMEM;
+	}
 	init_completion(&me173x_modem_done);
 	me173x_modem_task = kthread_run(me173x_modem_work, NULL,
 					"me173x-modem");
@@ -2195,6 +2256,10 @@ static void __exit me173x_modem_exit(void)
 		g_pci_registered = false;
 	}
 	me173x_stp_rx_stop();
+	proc_remove(g_nvram_entry);
+	g_nvram_entry = NULL;
+	vfree(g_nvram_buf);
+	g_nvram_buf = NULL;
 	proc_remove(g_modem_log_entry);
 	g_modem_log_entry = NULL;
 }

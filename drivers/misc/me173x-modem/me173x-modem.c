@@ -1739,6 +1739,28 @@ static int me173x_bt_flush(struct hci_dev *hdev)
 	return 0;
 }
 
+/* MTK vendor command to program the BT address (stock driver sends
+ * {01 1a fc 06 <addr LSB first>}).
+ */
+#define ME173X_HCI_OP_MTK_SET_BDADDR	0xfc1a
+
+static int me173x_bt_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
+{
+	struct sk_buff *skb;
+
+	skb = __hci_cmd_sync(hdev, ME173X_HCI_OP_MTK_SET_BDADDR, 6,
+			     bdaddr, HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb)) {
+		int ret = PTR_ERR(skb);
+
+		bt_dev_err(hdev, "set bdaddr %pM failed (%d)", bdaddr, ret);
+		return ret;
+	}
+	bt_dev_info(hdev, "bdaddr programmed to %pM", bdaddr);
+	kfree_skb(skb);
+	return 0;
+}
+
 static int me173x_bt_setup(struct hci_dev *hdev)
 {
 	struct sk_buff *skb;
@@ -2033,6 +2055,11 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 	hdev->setup = me173x_bt_setup;
 	memcpy(hdev->public_addr.b, bdaddr, sizeof(bdaddr));
 	me173x_log("BT MAC %pM (nvram or fallback)\n", bdaddr);
+	/* The MT6628 boots with a default address; mark it invalid so
+	 * the HCI core programs public_addr through set_bdaddr.
+	 */
+	hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
+	hdev->set_bdaddr = me173x_bt_set_bdaddr;
 	/* This firmware returns Unknown Command for Read Local
 	 * Extended Features page >= 2; without the quirk the init
 	 * stage fails and no mgmt index is ever created.

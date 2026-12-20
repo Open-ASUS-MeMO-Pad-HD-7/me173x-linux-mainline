@@ -1813,6 +1813,25 @@ static void me173x_gps_pins(bool on)
 		 on ? "mux" : "gpio", on ? "high" : "low");
 }
 
+/* ---- NVRAM-provided device data ----
+ * The MTK NVRAM container is parsed by the stock libnvram (MTD based);
+ * until that format is decoded here, fall back to valid unicast
+ * globally-administered placeholder addresses.
+ */
+static const u8 me173x_bt_mac_fallback[6] = { 0x00, 0x00, 0x46, 0xbb, 0xff, 0x01 };
+static const u8 me173x_wifi_mac_fallback[6] = { 0x00, 0x00, 0x46, 0xee, 0xaa, 0x02 };
+static u8 me173x_wifi_mac[6];
+
+static void me173x_nvram_get_mac(bool bt, u8 out[6])
+{
+	/* TODO(nvram): locate the APCFG/APRDEB/BT_ADDR item
+	 * (ap_nvram_btradio_mt6610_struct, MAC first) and the WIFI item
+	 * (MT6620_CFG_PARAM_STRUCT, MAC at +4) in the NVRAM image.
+	 */
+	memcpy(out, bt ? me173x_bt_mac_fallback : me173x_wifi_mac_fallback,
+	       sizeof(me173x_bt_mac_fallback));
+}
+
 static const struct tty_port_operations me173x_gps_port_ops = {
 	/* No carrier or hardware handshake on the STP link. */
 };
@@ -1956,9 +1975,11 @@ static void me173x_gps_remove_pci(struct pci_dev *pdev)
 
 static int me173x_bt_probe_pci(struct pci_dev *pdev)
 {
-	static const u8 bdaddr[6] = { 0x58, 0x4c, 0x31, 0x45, 0x4d, 0x58 };
+	u8 bdaddr[6];
 	struct hci_dev *hdev;
 	int ret;
+
+	me173x_nvram_get_mac(true, bdaddr);
 
 	me173x_log("BT probe start\n");
 	ret = me173x_wmt_func_ctrl(ME173X_WMT_DRV_BT, true);
@@ -1977,8 +1998,8 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 	hdev->flush = me173x_bt_flush;
 	hdev->send = me173x_bt_send;
 	hdev->setup = me173x_bt_setup;
-	/* TODO(nvram): real BD address comes from chip NVRAM. */
 	memcpy(hdev->public_addr.b, bdaddr, sizeof(bdaddr));
+	me173x_log("BT MAC %pM (nvram or fallback)\n", bdaddr);
 	/* This firmware returns Unknown Command for Read Local
 	 * Extended Features page >= 2; without the quirk the init
 	 * stage fails and no mgmt index is ever created.
@@ -2103,6 +2124,9 @@ static int me173x_modem_work(void *data)
 			}
 		}
 		me173x_log("PCI driver register ret=%d\n", ret);
+	me173x_nvram_get_mac(false, me173x_wifi_mac);
+	me173x_log("WiFi MAC %pM (nvram or fallback)\n", me173x_wifi_mac);
+
 	}
 
 	for (i = 0; i < 100 && !me173x_sdio_ready(); i++)

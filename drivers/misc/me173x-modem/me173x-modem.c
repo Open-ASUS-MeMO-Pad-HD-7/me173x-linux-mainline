@@ -715,24 +715,36 @@ static int me173x_uart_wmt_xchg(struct device *dev,
 
 static void me173x_uart_set_baud(void __iomem *uart, unsigned int baud)
 {
-	unsigned int quot = DIV_ROUND_UP(26000000, 256 * baud);
-	unsigned int sc, frac, sp;
+	static const u16 fraction_L_mapping[] = {
+		0, 1, 0x5, 0x15, 0x55, 0x57, 0x57, 0x77, 0x7F, 0xFF, 0xFF,
+	};
+	static const u16 fraction_M_mapping[] = {
+		0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 3,
+	};
+	const unsigned int uartclk = 26000000;
+	unsigned int quot, tmp, fraction;
 
+	quot = DIV_ROUND_UP(uartclk, 256 * baud);
 	if (!quot)
 		quot = 1;
-	sc = 26000000 / (baud * quot) - 1;
-	frac = ((26000000u * 100) / baud / quot) % 100;
-	sp = sc * frac / 100;
+	tmp = (uartclk / (baud * quot)) - 1;
+	fraction = ((uartclk * 100) / baud / quot) % 100;
+	fraction = DIV_ROUND_CLOSEST(fraction, 10);
 
 	writel(0x80, uart + 0x0c);
 	writel(quot & 0xff, uart + 0x00);
 	writel((quot >> 8) & 0xff, uart + 0x04);
 	writel(0x03, uart + 0x0c);
-	/* 8250_mtk highspeed formula for baud >= 115200 (quot is 1
-	 * there; HS register carries the fractional divisor). */
+	/* 8250_mtk highspeed mode (baud >= 115200): HS=3, sample
+	 * count/point and fractional divisor registers.  Without
+	 * FRACDIV the wire baud at 4000000 is off by ~8% and the
+	 * chip cannot receive.
+	 */
 	writel(0x03, uart + 0x24);
-	writel(sc, uart + 0x28);
-	writel(sp, uart + 0x2c);
+	writel(tmp, uart + 0x28);
+	writel((tmp >> 1) - 1, uart + 0x2c);
+	writel(fraction_L_mapping[fraction], uart + 0x54);
+	writel(fraction_M_mapping[fraction], uart + 0x58);
 	writel(0x07, uart + 0x08);
 }
 

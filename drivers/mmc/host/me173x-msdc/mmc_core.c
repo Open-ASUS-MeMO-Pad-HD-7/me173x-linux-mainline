@@ -2261,7 +2261,14 @@ static int me173x_mmc_sdio_read_cis(struct mmc_card *card, struct sdio_func *fun
     else
         prev = &card->tuples;
 
-    BUG_ON(*prev);
+    /* BUG_ON(*prev) compiled to an infinite loop on this platform
+     * and hung the SDIO init thread when a stale tuples pointer
+     * was present.  Refuse a second read gracefully instead. */
+    if (*prev) {
+        printf("SDIO CIS already read for func %u, refusing reread\n",
+               func ? func->num : 0);
+        return -EEXIST;
+    }
 
     {
         unsigned int tpl_count = 0;
@@ -2448,6 +2455,11 @@ int me173x_mmc_sdio_init_func(struct mmc_card *card, unsigned int fn)
 	func = malloc(sizeof(struct sdio_func));
 	if (!func)
 		return -1;
+
+	/* malloc does not zero: tuples/vendor/max_blksize/irq_handler
+	 * must not be heap garbage (a garbage func->tuples trips the
+	 * BUG_ON in read_cis and spins the init thread forever). */
+	memset(func, 0, sizeof(*func));
 
     func->card = card;
 	func->num  = fn;

@@ -647,6 +647,7 @@ static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 			return;
 		if (data[0] < 0x01 || data[0] > 0x04)
 			return;
+		pr_debug("me173x-modem: BT RX type=%u len=%u\n", data[0], len - 1);
 		skb = bt_skb_alloc(len - 1, GFP_ATOMIC);
 		if (!skb)
 			return;
@@ -1616,6 +1617,22 @@ static int me173x_bt_flush(struct hci_dev *hdev)
 	return 0;
 }
 
+static int me173x_bt_setup(struct hci_dev *hdev)
+{
+	struct sk_buff *skb;
+	int ret;
+
+	skb = __hci_cmd_sync(hdev, HCI_OP_RESET, 0, NULL, HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb)) {
+		ret = PTR_ERR(skb);
+		bt_dev_err(hdev, "HCI_Reset failed (%d)", ret);
+		return ret;
+	}
+	bt_dev_info(hdev, "HCI_Reset ok");
+	kfree_skb(skb);
+	return 0;
+}
+
 static int me173x_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	u8 type = hci_skb_pkt_type(skb);
@@ -1628,6 +1645,7 @@ static int me173x_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
 	}
 	payload[0] = type;
 	memcpy(payload + 1, skb->data, skb->len);
+	pr_debug("me173x-modem: BT TX type=%u len=%u\n", type, skb->len);
 	me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_BT, payload,
 			      skb->len + 1);
 	kfree(payload);
@@ -1657,6 +1675,7 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 	hdev->close = me173x_bt_close;
 	hdev->flush = me173x_bt_flush;
 	hdev->send = me173x_bt_send;
+	hdev->setup = me173x_bt_setup;
 	/* TODO(nvram): real BD address comes from chip NVRAM. */
 	memcpy(hdev->public_addr.b, bdaddr, sizeof(bdaddr));
 

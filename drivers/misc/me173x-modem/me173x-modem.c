@@ -150,6 +150,7 @@ static const struct proc_ops me173x_log_proc_ops = {
 static u8 *g_nvram_buf;
 static size_t g_nvram_len;
 static struct proc_dir_entry *g_nvram_entry;
+#define ME173X_NVRAM_WIFI_XTAL_OFF	0x06D
 
 static int me173x_nvram_load(void)
 {
@@ -1573,9 +1574,15 @@ static int me173x_hci_raw_set(const char *val, const struct kernel_param *kp)
 	u8 buf[64];
 	unsigned int len = 0;
 	const char *p = val;
+	u8 type = ME173X_STP_TYPE_BT;
 	int ret;
 
 	strscpy(hci_raw, val, sizeof(hci_raw));
+	/* Optional "<type>:" prefix selects the STP task (default BT). */
+	if (p[0] >= '0' && p[0] <= '7' && p[1] == ':') {
+		type = p[0] - '0';
+		p += 2;
+	}
 	while (p && *p && len < sizeof(buf)) {
 		unsigned int v;
 
@@ -1589,8 +1596,8 @@ static int me173x_hci_raw_set(const char *val, const struct kernel_param *kp)
 	}
 	if (!len)
 		return -EINVAL;
-	me173x_log("hci_raw TX len %u %*ph\n", len, len, buf);
-	me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_BT, buf, len);
+	me173x_log("stp_raw TX type %u len %u %*ph\n", type, len, len, buf);
+	me173x_stp_send_frame(&g_stp, type, buf, len);
 	return 0;
 }
 static const struct kernel_param_ops me173x_hci_raw_ops = {
@@ -1684,6 +1691,61 @@ static const struct kernel_param_ops me173x_stp_resync_ops = {
 module_param_cb(stp_resync, &me173x_stp_resync_ops, &stp_resync, 0644);
 MODULE_PARM_DESC(stp_resync, "Write 1 to send the STP inband resync packet");
 
+
+static int me173x_nvram_find_block(unsigned int *block);
+static int me173x_uart_wmt_xchg(struct device *dev,
+			       struct me173x_uart_stp *st,
+			       const u8 *cmd, unsigned int cmd_len,
+			       const u8 *evt_expect, unsigned int evt_len,
+			       unsigned int timeout_ms);
+
+/* Vendor mt6628_crystal_triming_set(): the NVRAM WIFI block holds a
+ * crystal-trim offset at 0x6D.  Bit 7 enables it, bit 6 means the
+ * offset is negative (value + offset - 128), otherwise it is added to
+ * the chip's current trim value.
+ */
+static int me173x_crystal_trim(struct device *dev)
+{
+	static const u8 get_cmd[] = { 0x01, 0x12, 0x02, 0x00, 0x00, 0x00 };
+	u8 set_cmd[] = { 0x01, 0x12, 0x02, 0x00, 0x01, 0x00 };
+	/* The chip does not echo the value it stored. */
+	static const u8 set_evt[] = { 0x02, 0x12, 0x02, 0x00, 0x01, 0x00 };
+	unsigned int block;
+	u8 off, cur;
+	int val, ret;
+
+	if (!g_nvram_buf || me173x_nvram_find_block(&block) ||
+	    block + ME173X_NVRAM_WIFI_XTAL_OFF >= g_nvram_len)
+		return 0;
+	off = g_nvram_buf[block + ME173X_NVRAM_WIFI_XTAL_OFF];
+	if (!(off & 0x80)) {
+		me173x_log("crystal trim: disabled in NVRAM\n");
+		return 0;
+	}
+	off &= 0x7f;
+
+	ret = me173x_uart_wmt_xchg(dev, &g_stp, get_cmd, sizeof(get_cmd),
+				  NULL, 0, 2000);
+	if (ret < 0)
+		return ret;
+	if (g_wmt_last_len < 6 || g_wmt_last_evt[0] != 0x02 ||
+	    g_wmt_last_evt[1] != 0x12) {
+		me173x_log("crystal trim: unexpected get reply %*ph\n",
+			   g_wmt_last_len, g_wmt_last_evt);
+		return -EIO;
+	}
+	cur = g_wmt_last_evt[5] & 0x7f;
+	if (off & 0x40)
+		val = cur + off - 128;
+	else
+		val = cur + off;
+	val = clamp(val, 0, 0x7f);
+	me173x_log("crystal trim: nvram off=%d current=0x%02x new=0x%02x\n",
+		   (off & 0x40) ? (int)off - 128 : (int)off, cur, val);
+	set_cmd[5] = val;
+	return me173x_uart_wmt_xchg(dev, &g_stp, set_cmd, sizeof(set_cmd),
+				   set_evt, sizeof(set_evt), 2000);
+}
 
 static int me173x_uart_wmt_xchg(struct device *dev,
 				struct me173x_uart_stp *st,
@@ -2052,6 +2114,9 @@ out_fw:
 	if (ret < 0)
 		return ret;
 	me173x_log("UART patch: STP UART mode set, chip ready\n");
+	ret = me173x_crystal_trim(dev);
+	if (ret < 0)
+		me173x_log("crystal trim failed %d (continuing)\n", ret);
 	WRITE_ONCE(g_stp.ack_auto_on, true);
 	return 0;
 }

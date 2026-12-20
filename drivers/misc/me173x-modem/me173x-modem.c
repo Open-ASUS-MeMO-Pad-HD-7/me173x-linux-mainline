@@ -925,7 +925,9 @@ out_fw:
 	if (ret < 0)
 		return ret;
 	me173x_uart_set_baud(uart, 4000000);
-	mdelay(50);
+	mdelay(200);
+	st.seq = 0;
+	st.ack = 0;
 	dev_info(dev, "UART patch: baud switched to 4000000\n");
 
 	ret = me173x_uart_wmt_xchg(dev, &st, set_stp_cmd,

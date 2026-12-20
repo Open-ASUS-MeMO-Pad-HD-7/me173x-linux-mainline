@@ -586,6 +586,11 @@ static bool me173x_stage_on(int bit)
 static int combo_reset;
 module_param(combo_reset, int, 0644);
 MODULE_PARM_DESC(combo_reset, "Pulse the MT6628 reset GPIO before bring-up");
+static int start_delay_ms = 3000;
+module_param(start_delay_ms, int, 0644);
+MODULE_PARM_DESC(start_delay_ms,
+		 "Delay in ms before bring-up starts (avoids the boot IO storm)");
+
 static int combo_pmu = -1;
 module_param(combo_pmu, int, 0644);
 MODULE_PARM_DESC(combo_pmu, "Drive the MT6628 PMU enable GPIO (176) to this level");
@@ -1038,6 +1043,17 @@ static int me173x_modem_work(void *data)
 	const struct firmware *fw;
 	u32 reg = 0;
 	int i, ret;
+
+	{
+		int slept = 0;
+
+		while (slept < start_delay_ms && !kthread_should_stop()) {
+			msleep(100);
+			slept += 100;
+		}
+		if (kthread_should_stop())
+			goto out;
+	}
 
 	if (combo_reset)
 		me173x_combo_reset(dev);

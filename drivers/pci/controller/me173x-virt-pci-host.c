@@ -101,6 +101,34 @@ static struct pci_ops me173x_pci_ops = {
 	.write = me173x_pci_write,
 };
 
+/* PCI driver for the host bridge function itself (4d45:0000), so
+ * lspci shows "Kernel driver in use: me173x-virt-pci-host" on
+ * 00:00.0.  The bridge hardware is this platform device; the PCI
+ * function is only a representation.
+ */
+static int me173x_virt_pci_bridge_probe(struct pci_dev *pdev,
+					const struct pci_device_id *id)
+{
+	dev_info(&pdev->dev, "virtual host bridge function bound\n");
+	return 0;
+}
+
+static void me173x_virt_pci_bridge_remove(struct pci_dev *pdev)
+{
+}
+
+static const struct pci_device_id me173x_virt_pci_bridge_ids[] = {
+	{ PCI_DEVICE(ME173X_PCI_VENDOR_ID, 0x0000) },
+	{ }
+};
+
+static struct pci_driver me173x_virt_pci_bridge_driver = {
+	.name = "me173x-virt-pci-host",
+	.id_table = me173x_virt_pci_bridge_ids,
+	.probe = me173x_virt_pci_bridge_probe,
+	.remove = me173x_virt_pci_bridge_remove,
+};
+
 static int me173x_virt_pci_host_probe(struct platform_device *pdev)
 {
 	LIST_HEAD(resources);
@@ -111,6 +139,17 @@ static int me173x_virt_pci_host_probe(struct platform_device *pdev)
 	/* No IORESOURCE_BUS entry: pci_scan_root_bus() inserts
 	 * [bus 00-ff] itself in that case.
 	 */
+
+	/* Register the bridge driver before the bus exists so the
+	 * 00:00.0 function matches at device_add time.
+	 */
+	{
+		int pret = pci_register_driver(&me173x_virt_pci_bridge_driver);
+
+		if (pret)
+			dev_warn(&pdev->dev, "bridge pci driver register failed %d\n",
+				 pret);
+	}
 
 	bus = pci_scan_root_bus(&pdev->dev, 0, &me173x_pci_ops, NULL,
 				&resources);
@@ -130,6 +169,7 @@ static void me173x_virt_pci_host_remove(struct platform_device *pdev)
 
 	if (bus)
 		pci_remove_bus(bus);
+	pci_unregister_driver(&me173x_virt_pci_bridge_driver);
 }
 
 static const struct of_device_id me173x_virt_pci_host_of_match[] = {

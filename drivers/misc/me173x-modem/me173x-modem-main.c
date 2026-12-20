@@ -27,6 +27,8 @@
  * firmware API.  STP traffic and patch download follow next.
  */
 #include <linux/module.h>
+#include "stp_exp.h"
+#include "wmt_exp.h"
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/slab.h>
@@ -741,6 +743,69 @@ static struct tty_struct *g_gps_tty_struct;
 static atomic_t g_gps_frames = ATOMIC_INIT(0);
 static DEFINE_KFIFO(g_fm_fifo, u8, 65536);
 
+/* ---- vendor WMT/STP API used by the vendored FM stack ---- */
+static int me173x_wmt_func_ctrl(u8 drv_type, bool on);
+static int me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
+				 const u8 *payload, unsigned int len);
+
+static MTK_WCN_STP_EVENT_CB g_fm_event_cb;
+static WMT_MSG_CB g_wmt_msg_cb[WMTDRV_TYPE_MAX];
+
+int mtk_wcn_stp_send_data(const u8 *buffer, u32 length, u8 type)
+{
+	int ret = me173x_stp_send_frame(&g_stp, type, buffer, length);
+
+	return ret < 0 ? 0 : (int)length;
+}
+
+int mtk_wcn_stp_receive_data(u8 *buffer, u32 length, u8 type)
+{
+	if (type == ME173X_STP_TYPE_FM)
+		return kfifo_out(&g_fm_fifo, buffer, length);
+	return 0;
+}
+
+int mtk_wcn_stp_register_event_cb(int type, MTK_WCN_STP_EVENT_CB func)
+{
+	if (type == ME173X_STP_TYPE_FM)
+		g_fm_event_cb = func;
+	return 0;
+}
+
+MTK_WCN_BOOL mtk_wcn_wmt_func_on(ENUM_WMTDRV_TYPE_T type)
+{
+	return me173x_wmt_func_ctrl((u8)type, true) ? MTK_WCN_BOOL_FALSE :
+						     MTK_WCN_BOOL_TRUE;
+}
+
+MTK_WCN_BOOL mtk_wcn_wmt_func_off(ENUM_WMTDRV_TYPE_T type)
+{
+	return me173x_wmt_func_ctrl((u8)type, false) ? MTK_WCN_BOOL_FALSE :
+						      MTK_WCN_BOOL_TRUE;
+}
+
+MTK_WCN_BOOL mtk_wcn_wmt_dsns_ctrl(ENUM_WMTDSNS_TYPE_T type)
+{
+	return MTK_WCN_BOOL_TRUE;
+}
+
+int mtk_wcn_wmt_msgcb_reg(ENUM_WMTDRV_TYPE_T type, WMT_MSG_CB cb)
+{
+	if (type < WMTDRV_TYPE_MAX)
+		g_wmt_msg_cb[type] = cb;
+	return 0;
+}
+
+int mtk_wcn_wmt_hwver_get(void)
+{
+	return 1;	/* MT6628 E2 */
+}
+
+int mtk_wcn_wmt_chipid_query(void)
+{
+	return 0x6628;
+}
+
 static int stp_baud = 4000000;
 module_param(stp_baud, int, 0644);
 MODULE_PARM_DESC(stp_baud, "STP UART baud rate after the patch is running");
@@ -1107,6 +1172,8 @@ static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 		break;
 	case ME173X_STP_TYPE_FM:
 		kfifo_in(&g_fm_fifo, data, len);
+		if (g_fm_event_cb)
+			g_fm_event_cb();
 		break;
 	case ME173X_STP_TYPE_STP:
 	case ME173X_STP_TYPE_INFO:
@@ -2960,6 +3027,9 @@ static int me173x_wmt_reg_write(u32 addr, u32 val, u32 mask)
 #define ME173X_FM_FREQ_MIN	1400000U	/* 87.5 MHz in 62.5 Hz units */
 #define ME173X_FM_FREQ_MAX	1728000U	/* 108 MHz */
 
+extern int me173x_fm_stack_init(void);
+extern void me173x_fm_stack_exit(void);
+
 static struct v4l2_device g_fm_v4l2_dev;
 static struct video_device *g_fm_vdev;
 static struct mutex g_fm_lock;
@@ -3073,6 +3143,11 @@ static int me173x_fm_probe_pci(struct pci_dev *pdev)
 		me173x_log("FM func on failed %d\n", ret);
 		return ret;
 	}
+	ret = me173x_fm_stack_init();
+	if (ret) {
+		me173x_log("FM stack init failed %d\n", ret);
+		goto err_func;
+	}
 	ret = v4l2_device_register(&pdev->dev, &g_fm_v4l2_dev);
 	if (ret)
 		goto err_func;
@@ -3108,6 +3183,7 @@ err_func:
 
 static void me173x_fm_remove_pci(struct pci_dev *pdev)
 {
+	me173x_fm_stack_exit();
 	if (g_fm_vdev) {
 		video_unregister_device(g_fm_vdev);
 		g_fm_vdev = NULL;
@@ -3201,6 +3277,10 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 	struct hci_dev *hdev;
 	int ret;
 
+	if (!me173x_stage_on(ME173X_STAGE_BT)) {
+		me173x_log("BT probe skipped by stage mask\n");
+		return 0;
+	}
 	me173x_nvram_get_mac(true, bdaddr);
 
 	me173x_log("BT probe start\n");
@@ -3357,7 +3437,7 @@ static int me173x_modem_work(void *data)
 		me173x_combo_reset(dev);
 	me173x_uart_probe(dev);
 
-	if (me173x_stage_on(ME173X_STAGE_BT)) {
+	{
 		ret = pci_register_driver(&me173x_pci_driver);
 		if (!ret) {
 			g_pci_registered = true;

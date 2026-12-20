@@ -1,0 +1,61 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/* WMT types and API used by the vendored MediaTek FM stack. */
+#ifndef _WMT_EXP_H_
+#define _WMT_EXP_H_
+
+#include <linux/types.h>
+
+typedef int MTK_WCN_BOOL;
+
+#define MTK_WCN_BOOL_FALSE	0
+#define MTK_WCN_BOOL_TRUE	1
+
+typedef enum _ENUM_WMTDRV_TYPE_T {
+	WMTDRV_TYPE_BT = 0,
+	WMTDRV_TYPE_FM = 1,
+	WMTDRV_TYPE_GPS = 2,
+	WMTDRV_TYPE_WIFI = 3,
+	WMTDRV_TYPE_WMT = 4,
+	WMTDRV_TYPE_STP = 5,
+	WMTDRV_TYPE_SDIO1 = 6,
+	WMTDRV_TYPE_SDIO2 = 7,
+	WMTDRV_TYPE_LPBK = 8,
+	WMTDRV_TYPE_COREDUMP = 9,
+	WMTDRV_TYPE_MAX
+} ENUM_WMTDRV_TYPE_T, *P_ENUM_WMTDRV_TYPE_T;
+
+typedef enum _ENUM_WMTDSNS_TYPE_T {
+	WMTDSNS_FM_DISABLE = 0,
+	WMTDSNS_FM_ENABLE = 1,
+	WMTDSNS_FM_GPS_DISABLE = 2,
+	WMTDSNS_FM_GPS_ENABLE = 3,
+	WMTDSNS_MAX
+} ENUM_WMTDSNS_TYPE_T, *P_ENUM_WMTDSNS_TYPE_T;
+
+typedef enum _ENUM_WMTMSG_TYPE_T {
+	WMTMSG_TYPE_POWER_ON = 0,
+	WMTMSG_TYPE_POWER_OFF = 1,
+	WMTMSG_TYPE_RESET = 2,
+	WMTMSG_TYPE_STP_RDY = 3,
+	WMTMSG_TYPE_HW_FUNC_ON = 4,
+	WMTMSG_TYPE_MAX
+} ENUM_WMTMSG_TYPE_T, *P_ENUM_WMTMSG_TYPE_T;
+
+typedef enum _ENUM_WMTRSTMSG_TYPE_T {
+	WMTRSTMSG_RESET_START = 0x0,
+	WMTRSTMSG_RESET_END = 0x1,
+	WMTRSTMSG_RESET_MAX,
+	WMTRSTMSG_RESET_INVALID = 0xff
+} ENUM_WMTRSTMSG_TYPE_T, *P_ENUM_WMTRSTMSG_TYPE_T;
+
+typedef void (*WMT_MSG_CB)(ENUM_WMTDRV_TYPE_T src, ENUM_WMTDRV_TYPE_T dst,
+			  ENUM_WMTMSG_TYPE_T type, void *buf, unsigned int sz);
+
+MTK_WCN_BOOL mtk_wcn_wmt_func_on(ENUM_WMTDRV_TYPE_T type);
+MTK_WCN_BOOL mtk_wcn_wmt_func_off(ENUM_WMTDRV_TYPE_T type);
+MTK_WCN_BOOL mtk_wcn_wmt_dsns_ctrl(ENUM_WMTDSNS_TYPE_T type);
+int mtk_wcn_wmt_msgcb_reg(ENUM_WMTDRV_TYPE_T type, WMT_MSG_CB cb);
+int mtk_wcn_wmt_hwver_get(void);
+int mtk_wcn_wmt_chipid_query(void);
+
+#endif /* _WMT_EXP_H_ */

@@ -663,12 +663,19 @@ static void me173x_uart_send_stp(void __iomem *uart, const u8 *payload,
 }
 
 
-/* ---- STP over UART with seq/ack (vendor stp_core fullset mode) ---- */
-struct me173x_uart_stp {
-	void __iomem *uart;
-	u8 seq;
-	u8 ack;
-};
+/* ---- STP over UART: reliable layer (vendor stp_core fullset mode) ----
+ *
+ * Every data frame carries a 3-bit sequence number and an ack field.
+ * The sender keeps up to ME173X_STP_WINSIZE frames in flight; the
+ * receiver acknowledges each in-sequence frame with a bare 4-byte
+ * header.  Unacknowledged frames are retransmitted after a timeout,
+ * and host/firmware sequence state is resynchronised through the
+ * inband-reset handshake.
+ */
+
+#define ME173X_STP_WINSIZE	7
+#define ME173X_STP_RETRY_LIMIT	10
+#define ME173X_STP_TX_TIMEOUT_MS	180
 
 #define ME173X_STP_MAX_FRAME	2048
 #define ME173X_STP_TYPE_BT	0
@@ -676,7 +683,32 @@ struct me173x_uart_stp {
 #define ME173X_STP_TYPE_GPS	2
 #define ME173X_STP_TYPE_WIFI	3
 #define ME173X_STP_TYPE_WMT	4
-#define ME173X_STP_TYPE_INFO	5
+#define ME173X_STP_TYPE_STP	5	/* firmware control messages */
+#define ME173X_STP_TYPE_INFO	6	/* firmware log */
+
+struct me173x_stp_slot {
+	u8 *buf;
+	u16 len;
+};
+
+struct me173x_uart_stp {
+	void __iomem *uart;
+	/* Sequence state, protected by g_stp_state_lock. */
+	u8 txseq;		/* next seq to send */
+	u8 txack;		/* ack to piggyback = last accepted rx seq */
+	u8 rxack;		/* last ack received from the chip */
+	u8 winspace;		/* free slots in the chip's rx window */
+	u8 expected_rxseq;	/* next rx seq we expect */
+	u8 retry_times;
+	u8 timeout_rxack;	/* rxack seen by the last timeout */
+	bool inband_rst_set;
+	bool fullset;		/* reliable layer active (after SET_STP) */
+	bool ack_pending;
+	u8 ack_val;
+	struct me173x_stp_slot slot[8];
+	struct delayed_work tx_timeout;
+	wait_queue_head_t tx_wait;
+};
 
 struct me173x_stp_frame {
 	struct list_head list;
@@ -686,8 +718,7 @@ struct me173x_stp_frame {
 };
 
 static struct me173x_uart_stp g_stp;
-/* Defined with its module_param later; used by the TX path. */
-static int stp_arq;
+static DEFINE_SPINLOCK(g_stp_state_lock);
 static DEFINE_MUTEX(g_stp_tx_lock);
 static LIST_HEAD(g_wmt_rx_queue);
 static DEFINE_SPINLOCK(g_wmt_rx_lock);
@@ -695,8 +726,6 @@ static struct task_struct *g_rx_task;
 static struct completion g_rx_done;
 static bool g_rx_stop;
 static unsigned long g_stp_last_rx;
-static u8 g_stp_peer_ack;
-static struct completion g_stp_ack_done;
 static atomic_t g_stp_info_frames = ATOMIC_INIT(0);
 static atomic_t g_stp_other_frames = ATOMIC_INIT(0);
 static struct hci_dev *g_hci_dev;
@@ -705,96 +734,282 @@ static struct tty_struct *g_gps_tty_struct;
 static atomic_t g_gps_frames = ATOMIC_INIT(0);
 static DEFINE_KFIFO(g_fm_fifo, u8, 65536);
 
-static void me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
-				  const u8 *payload, unsigned int len)
+static int stp_baud = 4000000;
+module_param(stp_baud, int, 0644);
+MODULE_PARM_DESC(stp_baud, "STP UART baud rate after the patch is running");
+
+static int stp_debug;
+module_param(stp_debug, int, 0644);
+MODULE_PARM_DESC(stp_debug, "Log every STP frame with seq/ack");
+
+static int rx_dump;
+module_param(rx_dump, int, 0644);
+MODULE_PARM_DESC(rx_dump, "Dump raw UART2 RX bytes in 16-byte lines");
+
+static void me173x_stp_inband_reset(void);
+
+static void me173x_stp_write(void __iomem *uart, const u8 *buf,
+			    unsigned int len)
 {
-	u8 hdr[4];
-	u16 crc = me173x_stp_crc16(payload, len);
 	unsigned int k;
 
-	mutex_lock(&g_stp_tx_lock);
-	hdr[0] = 0x80 | (st->seq << 3) | st->ack;
-	hdr[1] = (type << 4) | ((len >> 8) & 0x0f);
-	hdr[2] = len & 0xff;
-	hdr[3] = hdr[0] + hdr[1] + hdr[2];
-	/* Optional stop-and-wait: resend until the chip acknowledges
-	 * this seq in the ack field of any frame it sends.
-	 */
-	for (k = 0; k < 4; k++)
-		me173x_uart_putc(st->uart, hdr[k]);
 	for (k = 0; k < len; k++)
-		me173x_uart_putc(st->uart, payload[k]);
-	me173x_uart_putc(st->uart, crc & 0xff);
-	me173x_uart_putc(st->uart, crc >> 8);
-	if (stp_arq) {
-		int tries;
-
-		for (tries = 0; tries < 3; tries++) {
-			unsigned long left;
-
-			reinit_completion(&g_stp_ack_done);
-			if (READ_ONCE(g_stp_peer_ack) == st->seq)
-				break;
-			left = wait_for_completion_timeout(&g_stp_ack_done,
-							  msecs_to_jiffies(30));
-			if (left && READ_ONCE(g_stp_peer_ack) == st->seq)
-				break;
-			/* resend the same frame/seq */
-			for (k = 0; k < 4; k++)
-				me173x_uart_putc(st->uart, hdr[k]);
-			for (k = 0; k < len; k++)
-				me173x_uart_putc(st->uart, payload[k]);
-			me173x_uart_putc(st->uart, crc & 0xff);
-			me173x_uart_putc(st->uart, crc >> 8);
-		}
-		if (tries == 3)
-			me173x_log("STP TX seq %u unacked, continuing\n", st->seq);
-	}
-	if (type == ME173X_STP_TYPE_GPS)
-		me173x_log("GPS TX len %u seq %u ack %u\n", len,
-			   st->seq, st->ack);
-	st->seq = (st->seq + 1) & 7;
-	mutex_unlock(&g_stp_tx_lock);
+		me173x_uart_putc(uart, buf[k]);
 }
 
-/* Stock stp_send_ack(): a bare 4-byte header, seq 0, ack = the
- * sequence number just received.  The peer's TX window is only
- * released when these arrive.
- */
-static void me173x_stp_send_ack(u8 seq)
+/* Bare ACK frame: 4-byte header, seq 0, no payload and no CRC. */
+static void me173x_stp_write_ack(void __iomem *uart, u8 ack)
 {
-	u8 h[4];
-	unsigned int k;
+	u8 h[4] = { 0x80 | ack, 0x00, 0x00, 0x00 };
 
-	if (!g_stp.uart)
-		return;
-	h[0] = 0x80 | seq;
-	h[1] = 0x00;
-	h[2] = 0x00;
 	h[3] = (h[0] + h[1] + h[2]) & 0xff;
-	if (!mutex_trylock(&g_stp_tx_lock))
-		return;
-	for (k = 0; k < 4; k++)
-		me173x_uart_putc(g_stp.uart, h[k]);
+	me173x_stp_write(uart, h, sizeof(h));
+}
+
+/* Send a pending RX acknowledgement; caller holds g_stp_tx_lock. */
+static void me173x_stp_flush_ack(struct me173x_uart_stp *st)
+{
+	unsigned long flags;
+	bool pending;
+	u8 val;
+
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	pending = st->ack_pending;
+	val = st->ack_val;
+	st->ack_pending = false;
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+	if (pending && st->uart)
+		me173x_stp_write_ack(st->uart, val);
+}
+
+/* Vendor stp_rest_ctx_state(): sequence state only. */
+static void me173x_stp_reset_state_locked(struct me173x_uart_stp *st)
+{
+	st->txseq = 0;
+	st->txack = 7;		/* 7 = nothing received yet */
+	st->rxack = 7;
+	st->winspace = ME173X_STP_WINSIZE;
+	st->expected_rxseq = 0;
+	st->retry_times = 0;
+	st->timeout_rxack = 7;
+	st->ack_pending = false;
+}
+
+static void me173x_stp_reset_state(struct me173x_uart_stp *st)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	me173x_stp_reset_state_locked(st);
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+	wake_up_all(&st->tx_wait);
+}
+
+/* The ROM/firmware only speaks the reliable fullset protocol after the
+ * SET_STP command; before that (patch download) it uses the raw "mand"
+ * format: zero header checksum, no CRC, no sequence accounting.
+ */
+static void me173x_stp_set_fullset(bool on)
+{
+	WRITE_ONCE(g_stp.fullset, on);
+	me173x_stp_reset_state(&g_stp);
+	me173x_log("STP mode: %s\n", on ? "fullset" : "mand");
+}
+
+/* Vendor stp_process_rxack(): free the TX slots the chip has acked.
+ * Returns true when the ack was new and valid.
+ */
+static bool me173x_stp_process_rxack_locked(struct me173x_uart_stp *st, u8 ack)
+{
+	u8 r;
+	int freed = 0;
+
+	if (st->rxack == ack)
+		return false;
+	r = (st->rxack + 1) & 7;
+	while (r != st->txseq) {
+		freed++;
+		if (r == ack)
+			break;
+		r = (r + 1) & 7;
+	}
+	if (r != ack)
+		return false;
+	st->rxack = ack;
+	st->winspace += freed;
+	if (st->winspace > ME173X_STP_WINSIZE)
+		st->winspace = ME173X_STP_WINSIZE;
+	st->retry_times = 0;
+	return true;
+}
+
+static void me173x_stp_timer_update(struct me173x_uart_stp *st)
+{
+	unsigned long flags;
+	bool idle;
+
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	idle = st->winspace == ME173X_STP_WINSIZE;
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+	if (idle)
+		cancel_delayed_work(&st->tx_timeout);
+	else
+		mod_delayed_work(system_wq, &st->tx_timeout,
+				 msecs_to_jiffies(ME173X_STP_TX_TIMEOUT_MS));
+}
+
+static bool me173x_stp_tx_avail(struct me173x_uart_stp *st)
+{
+	unsigned long flags;
+	bool ok;
+
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	ok = st->winspace > 0;
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+	return ok;
+}
+
+/* Refresh the ack field of a stored TX frame before (re)transmission. */
+static void me173x_stp_update_slot_ack_locked(struct me173x_uart_stp *st,
+					      u8 seq)
+{
+	struct me173x_stp_slot *s = &st->slot[seq];
+
+	s->buf[0] = (s->buf[0] & 0xf8) | st->txack;
+	s->buf[3] = (s->buf[0] + s->buf[1] + s->buf[2]) & 0xff;
+}
+
+static int me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
+				 const u8 *payload, unsigned int len)
+{
+	struct me173x_stp_slot *s;
+	unsigned long flags;
+	u16 crc;
+	u8 seq;
+	long left;
+
+	if (!st->uart || !st->slot[0].buf)
+		return -ENODEV;
+	if (len > ME173X_STP_MAX_FRAME)
+		return -EINVAL;
+	left = wait_event_interruptible_timeout(st->tx_wait,
+			me173x_stp_tx_avail(st), msecs_to_jiffies(1000));
+	if (left <= 0) {
+		/* The chip's raw frames never acknowledge our frames, so
+		 * the window cannot close for good: keep the link alive.
+		 */
+		spin_lock_irqsave(&g_stp_state_lock, flags);
+		st->winspace = ME173X_STP_WINSIZE;
+		st->retry_times = 0;
+		spin_unlock_irqrestore(&g_stp_state_lock, flags);
+		me173x_log("STP TX: window stalled, forcing open (type %u)\n",
+			   type);
+	}
+
+	crc = me173x_stp_crc16(payload, len);
+	mutex_lock(&g_stp_tx_lock);
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	seq = st->txseq;
+	s = &st->slot[seq];
+	s->buf[0] = 0x80 | (seq << 3) | st->txack;
+	s->buf[1] = (type << 4) | ((len >> 8) & 0x0f);
+	s->buf[2] = len & 0xff;
+	s->buf[3] = (s->buf[0] + s->buf[1] + s->buf[2]) & 0xff;
+	memcpy(s->buf + 4, payload, len);
+	s->buf[4 + len] = crc & 0xff;
+	s->buf[5 + len] = crc >> 8;
+	s->len = 6 + len;
+	st->txseq = (seq + 1) & 7;
+	if (st->fullset)
+		st->winspace--;
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+
+	if (stp_debug)
+		me173x_log("STP TX type %u seq %u ack %u len %u\n", type, seq,
+			   s->buf[0] & 7, len);
+	if (type == ME173X_STP_TYPE_GPS)
+		me173x_log("GPS TX len %u seq %u\n", len, seq);
+	me173x_stp_write(st->uart, s->buf, s->len);
+	me173x_stp_flush_ack(st);
 	mutex_unlock(&g_stp_tx_lock);
+
+	if (st->fullset)
+		me173x_stp_timer_update(st);
+	return len;
+}
+
+static void me173x_stp_tx_timeout_work(struct work_struct *work)
+{
+	struct me173x_uart_stp *st = container_of(to_delayed_work(work),
+						  struct me173x_uart_stp,
+						  tx_timeout);
+	unsigned long flags;
+	u8 seq, txseq;
+	u8 retry;
+	bool resend;
+
+	mutex_lock(&g_stp_tx_lock);
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	if (st->winspace == ME173X_STP_WINSIZE) {
+		spin_unlock_irqrestore(&g_stp_state_lock, flags);
+		mutex_unlock(&g_stp_tx_lock);
+		return;
+	}
+	seq = (st->rxack + 1) & 7;
+	txseq = st->txseq;
+	/* Retransmitting without a real ack would duplicate commands the
+	 * chip already executed, so only resend when the ack progressed.
+	 */
+	resend = seq != txseq && st->rxack != st->timeout_rxack;
+	st->timeout_rxack = st->rxack;
+	st->retry_times++;
+	retry = st->retry_times;
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+
+	if (retry > ME173X_STP_RETRY_LIMIT) {
+		me173x_log("STP TX: no acks, forcing window open\n");
+		spin_lock_irqsave(&g_stp_state_lock, flags);
+		st->winspace = ME173X_STP_WINSIZE;
+		st->retry_times = 0;
+		spin_unlock_irqrestore(&g_stp_state_lock, flags);
+		wake_up(&st->tx_wait);
+		mutex_unlock(&g_stp_tx_lock);
+		return;
+	}
+	me173x_log("STP TX timeout: resend %u..%u (retry %u)\n", seq,
+		   (txseq + 7) & 7, retry);
+	if (resend) {
+		u8 k;
+
+		for (k = 0; k < 4; k++)
+			me173x_uart_putc(st->uart, 0x7f);
+		while (seq != txseq) {
+			spin_lock_irqsave(&g_stp_state_lock, flags);
+			me173x_stp_update_slot_ack_locked(st, seq);
+			spin_unlock_irqrestore(&g_stp_state_lock, flags);
+			me173x_stp_write(st->uart, st->slot[seq].buf,
+					 st->slot[seq].len);
+			seq = (seq + 1) & 7;
+		}
+	}
+	me173x_stp_flush_ack(st);
+	mutex_unlock(&g_stp_tx_lock);
+
+	me173x_stp_timer_update(st);
 }
 
 static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 {
 	g_stp_last_rx = jiffies;
 
-	if (!len) {
-		me173x_log("STP ack frame type %u ack %u\n", type, g_stp.ack);
+	if (!len)
 		return;
-	}
 
 	switch (type) {
 	case ME173X_STP_TYPE_WMT: {
 		struct me173x_stp_frame *fr;
 		unsigned long flags;
 
-		if (!len)
-			return;
 		fr = kmalloc(sizeof(*fr), GFP_KERNEL);
 		if (!fr)
 			return;
@@ -813,9 +1028,13 @@ static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 			return;
 		if (data[0] < 0x01 || data[0] > 0x04)
 			return;
+		if (stp_debug)
+			me173x_log("BT RX type %u len %u %*ph\n", data[0], len - 1,
+				   (int)min_t(unsigned int, len - 1, 16),
+				   data + 1);
 		pr_debug("me173x-modem: BT RX type=%u len=%u %*ph\n", data[0],
-			len - 1, (int)min_t(unsigned int, len - 1, 32),
-			data + 1);
+			 len - 1, (int)min_t(unsigned int, len - 1, 32),
+			 data + 1);
 		skb = bt_skb_alloc(len - 1, GFP_ATOMIC);
 		if (!skb)
 			return;
@@ -827,7 +1046,7 @@ static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 	case ME173X_STP_TYPE_GPS:
 		if (atomic_inc_return(&g_gps_frames) <= 8)
 			me173x_log("me173x-modem: GPS RX len %u: %*ph\n", len,
-				(int)min_t(unsigned int, len, 48), data);
+				   (int)min_t(unsigned int, len, 48), data);
 		if (g_gps_tty_struct) {
 			tty_insert_flip_string(&g_gps_port, data, len);
 			tty_flip_buffer_push(&g_gps_port);
@@ -836,10 +1055,11 @@ static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 	case ME173X_STP_TYPE_FM:
 		kfifo_in(&g_fm_fifo, data, len);
 		break;
+	case ME173X_STP_TYPE_STP:
 	case ME173X_STP_TYPE_INFO:
 		atomic_inc(&g_stp_info_frames);
-		me173x_log("me173x-modem: STP info frame len %u: %*ph\n",
-			len, (int)min_t(unsigned int, len, 64), data);
+		me173x_log("me173x-modem: STP msg type %u len %u: %*ph\n",
+			   type, len, (int)min_t(unsigned int, len, 64), data);
 		break;
 	default:
 		atomic_inc(&g_stp_other_frames);
@@ -847,19 +1067,131 @@ static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 	}
 }
 
+/* Header-only frame: carries only an ack (or the firmware's answer to
+ * an inband reset).  There is no payload and no CRC.
+ */
+static void me173x_stp_rx_ack(u8 type, u8 seq, u8 ack)
+{
+	unsigned long flags;
+	bool acked = false, inband = false;
+
+	if (!g_stp.fullset)
+		return;
+	if (stp_debug)
+		me173x_log("STP RX hdr-only type %u seq %u ack %u inband %d\n",
+			   type, seq, ack, g_stp.inband_rst_set);
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	if (g_stp.inband_rst_set && type == ME173X_STP_TYPE_STP &&
+	    seq == 0 && ack == 0) {
+		/* Firmware acknowledged the inband reset: both sides
+		 * restart their sequence state from scratch.
+		 */
+		me173x_stp_reset_state_locked(&g_stp);
+		g_stp.inband_rst_set = false;
+		inband = true;
+	} else if (!g_stp.inband_rst_set) {
+		acked = me173x_stp_process_rxack_locked(&g_stp, ack);
+	}
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+
+	if (acked)
+		wake_up(&g_stp.tx_wait);
+	if (inband)
+		me173x_log("STP inband reset acknowledged by firmware\n");
+	me173x_stp_timer_update(&g_stp);
+}
+
+/* Complete data frame (header + payload + CRC).  "raw" frames come
+ * from the chip's mand-style path (zero header checksum): they carry no
+ * usable sequence/ack information and are delivered as-is.
+ */
+static void me173x_stp_rx_frame(u8 type, u8 seq, u8 ack, const u8 *payload,
+			       unsigned int len, bool raw)
+{
+	unsigned long flags;
+	bool accept = false, acked = false;
+
+	g_stp_last_rx = jiffies;
+	if (raw || type == ME173X_STP_TYPE_STP ||
+	    type == ME173X_STP_TYPE_INFO) {
+		/* These carry no usable RX sequence, but their ack field
+		 * may still release our TX slots.
+		 */
+		if (g_stp.fullset) {
+			spin_lock_irqsave(&g_stp_state_lock, flags);
+			if (!g_stp.inband_rst_set)
+				acked = me173x_stp_process_rxack_locked(&g_stp,
+									ack);
+			spin_unlock_irqrestore(&g_stp_state_lock, flags);
+			if (acked)
+				wake_up(&g_stp.tx_wait);
+		}
+		me173x_stp_dispatch(type, payload, len);
+		return;
+	}
+	if (!g_stp.fullset) {
+		me173x_stp_dispatch(type, payload, len);
+		return;
+	}
+
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	if (stp_debug)
+		me173x_log("STP RX type %u seq %u ack %u expected %u len %u\n",
+			   type, seq, ack, g_stp.expected_rxseq, len);
+	if (!g_stp.inband_rst_set) {
+		acked = me173x_stp_process_rxack_locked(&g_stp, ack);
+		if (seq == g_stp.expected_rxseq) {
+			g_stp.txack = seq;
+			g_stp.expected_rxseq = (seq + 1) & 7;
+			g_stp.ack_pending = true;
+			g_stp.ack_val = seq;
+			accept = true;
+		} else {
+			/* Re-ack the last good seq so the chip retries. */
+			me173x_log("STP RX out of order: seq %u expected %u\n",
+				   seq, g_stp.expected_rxseq);
+			g_stp.ack_pending = true;
+			g_stp.ack_val = g_stp.txack;
+		}
+	}
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+
+	if (accept)
+		me173x_stp_dispatch(type, payload, len);
+	if (acked)
+		wake_up(&g_stp.tx_wait);
+	me173x_stp_timer_update(&g_stp);
+	if (mutex_trylock(&g_stp_tx_lock)) {
+		me173x_stp_flush_ack(&g_stp);
+		mutex_unlock(&g_stp_tx_lock);
+	}
+}
+
 static int me173x_stp_rx_thread(void *data)
 {
-	enum { RX_SYNC, RX_HDR, RX_PAYLOAD, RX_CRC1, RX_CRC2 } state = RX_SYNC;
+	enum { RX_SYNC, RX_HDR, RX_PAYLOAD, RX_CRC1, RX_CRC2, RX_RESYNC };
 	static u8 framebuf[ME173X_STP_MAX_FRAME];
 	u8 hdr[4];
-	int hidx = 0, idle = 0;
+	u8 dump[16];
+	int dump_len = 0;
+	unsigned int overruns = 0;
+	int hidx = 0, idle = 0, resync = 0;
 	unsigned int remaining = 0, payload_len = 0, frame_len = 0;
+	u16 crc_rx = 0;
 	u8 type = 0;
+	bool raw_hdr = false;
+	int state = RX_SYNC;
 	bool oversized = false;
 
 	while (!READ_ONCE(g_rx_stop)) {
 		u32 lsr = readl(g_stp.uart + 0x14);
 
+		if (lsr & 0x02) {	/* RX FIFO overrun */
+			overruns++;
+			if (overruns <= 8 || !(overruns % 16))
+				me173x_log("UART RX overrun (%u)\n",
+					   overruns);
+		}
 		if (!(lsr & 1)) {
 			cpu_relax();
 			if (++idle > 20000) {
@@ -872,30 +1204,78 @@ static int me173x_stp_rx_thread(void *data)
 		{
 			u8 byte = readl(g_stp.uart + 0x00) & 0xff;
 
+			if (rx_dump && g_stp.fullset) {
+				dump[dump_len++] = byte;
+				if (dump_len == sizeof(dump)) {
+					me173x_log("RXB %*ph\n", dump_len, dump);
+					dump_len = 0;
+				}
+			}
 			switch (state) {
 			case RX_SYNC:
-				if (byte & 0x80) {
+				if (byte == 0x7f) {
+					resync = 1;
+					state = RX_RESYNC;
+				} else if (byte & 0x80) {
 					hdr[0] = byte;
 					hidx = 1;
 					state = RX_HDR;
 				}
 				break;
+			case RX_RESYNC:
+				if (byte == 0x7f) {
+					if (++resync >= 4) {
+						resync = 0;
+						state = RX_SYNC;
+					}
+				} else {
+					/* Not 0x7f: the pattern ended here.
+					 * Reprocess the byte: it may be the
+					 * header start of the next frame.
+					 */
+					resync = 0;
+					if (byte & 0x80) {
+						hdr[0] = byte;
+						hidx = 1;
+						state = RX_HDR;
+					} else {
+						state = RX_SYNC;
+					}
+				}
+				break;
 			case RX_HDR:
 				hdr[hidx++] = byte;
-				if (hidx == 4) {
-					type = (hdr[1] >> 4) & 0xf;
-					g_stp.ack = (hdr[0] >> 3) & 7;
-					g_stp_peer_ack = hdr[0] & 7;
-					complete(&g_stp_ack_done);
-					frame_len = ((hdr[1] & 0xf) << 8) | hdr[2];
-					oversized = frame_len > ME173X_STP_MAX_FRAME;
-					if (oversized)
-						me173x_log("me173x-modem: STP oversized frame type %u len %u, draining\n",
-							type, frame_len);
-					remaining = frame_len;
-					payload_len = 0;
-					state = frame_len ? RX_PAYLOAD : RX_CRC1;
+				if (hidx < 4)
+					break;
+				/* checksum 0 marks the chip's mand-style
+				 * framing: no checksum, no CRC, no seq.
+				 */
+				raw_hdr = hdr[3] == 0;
+				if (!raw_hdr &&
+				    ((hdr[0] + hdr[1] + hdr[2]) & 0xff) !=
+				    hdr[3]) {
+					me173x_log("STP RX hdr checksum error %*ph\n",
+						   4, hdr);
+					state = RX_SYNC;
+					break;
 				}
+				type = (hdr[1] >> 4) & 0x7;
+				frame_len = ((hdr[1] & 0x0f) << 8) | hdr[2];
+				if (!frame_len) {
+					if (!raw_hdr)
+						me173x_stp_rx_ack(type,
+								 (hdr[0] >> 3) & 7,
+								 hdr[0] & 7);
+					state = RX_SYNC;
+					break;
+				}
+				oversized = frame_len > ME173X_STP_MAX_FRAME;
+				if (oversized)
+					me173x_log("STP RX oversized frame type %u len %u, draining\n",
+						   type, frame_len);
+				remaining = frame_len;
+				payload_len = 0;
+				state = RX_PAYLOAD;
 				break;
 			case RX_PAYLOAD:
 				if (!oversized)
@@ -904,12 +1284,29 @@ static int me173x_stp_rx_thread(void *data)
 					state = RX_CRC1;
 				break;
 			case RX_CRC1:
+				crc_rx = byte;
 				state = RX_CRC2;
 				break;
 			case RX_CRC2:
-				if (!oversized)
-					me173x_stp_dispatch(type, framebuf,
-							    payload_len);
+				crc_rx |= byte << 8;
+				if (!oversized) {
+					if (raw_hdr || !crc_rx ||
+					    type == ME173X_STP_TYPE_STP ||
+					    type == ME173X_STP_TYPE_INFO ||
+					    !g_stp.fullset ||
+					    me173x_stp_crc16(framebuf,
+							     payload_len) ==
+					    crc_rx)
+						me173x_stp_rx_frame(type,
+								    (hdr[0] >> 3) & 7,
+								    hdr[0] & 7,
+								    framebuf,
+								    payload_len,
+								    raw_hdr);
+					else
+						me173x_log("STP RX CRC error type %u len %u\n",
+							   type, payload_len);
+				}
 				state = RX_SYNC;
 				break;
 			}
@@ -923,15 +1320,22 @@ static int me173x_stp_rx_start(void __iomem *uart)
 {
 	struct me173x_stp_frame *fr, *tmp;
 	unsigned long flags;
+	int i;
 
 	g_stp.uart = uart;
-	g_stp.seq = 0;
-	/* Empirically the chip accepts the first HCI Reset only
-	 * with ack 0 (stock's txack 7 leaves it unanswered here).
-	 */
-	g_stp.ack = 0;
-	g_stp_peer_ack = 0;
-	init_completion(&g_stp_ack_done);
+	for (i = 0; i < 8; i++) {
+		if (!g_stp.slot[i].buf) {
+			g_stp.slot[i].buf = kmalloc(ME173X_STP_MAX_FRAME + 6,
+						    GFP_KERNEL);
+			if (!g_stp.slot[i].buf)
+				return -ENOMEM;
+		}
+		g_stp.slot[i].len = 0;
+	}
+	init_waitqueue_head(&g_stp.tx_wait);
+	INIT_DELAYED_WORK(&g_stp.tx_timeout, me173x_stp_tx_timeout_work);
+	WRITE_ONCE(g_stp.fullset, false);
+	me173x_stp_reset_state(&g_stp);
 	g_rx_stop = false;
 	g_stp_last_rx = jiffies;
 
@@ -944,18 +1348,31 @@ static int me173x_stp_rx_start(void __iomem *uart)
 
 	init_completion(&g_rx_done);
 	g_rx_task = kthread_run(me173x_stp_rx_thread, NULL, "me173x-stp-rx");
-	if (IS_ERR(g_rx_task))
-		return PTR_ERR(g_rx_task);
+	if (IS_ERR(g_rx_task)) {
+		int ret = PTR_ERR(g_rx_task);
+
+		g_rx_task = NULL;
+		return ret;
+	}
 	return 0;
 }
 
 static void me173x_stp_rx_stop(void)
 {
-	if (!g_rx_task)
-		return;
-	WRITE_ONCE(g_rx_stop, true);
-	wait_for_completion_timeout(&g_rx_done, msecs_to_jiffies(3000));
-	g_rx_task = NULL;
+	int i;
+
+	if (g_rx_task) {
+		WRITE_ONCE(g_rx_stop, true);
+		wait_for_completion_timeout(&g_rx_done,
+					    msecs_to_jiffies(3000));
+		g_rx_task = NULL;
+	}
+	cancel_delayed_work_sync(&g_stp.tx_timeout);
+	for (i = 0; i < 8; i++) {
+		kfree(g_stp.slot[i].buf);
+		g_stp.slot[i].buf = NULL;
+	}
+	g_stp.uart = NULL;
 }
 
 static void me173x_stp_wait_quiet(unsigned int quiet_ms,
@@ -978,40 +1395,64 @@ static void me173x_stp_wait_quiet(unsigned int quiet_ms,
 static u8 g_wmt_last_evt[64];
 static int g_wmt_last_len;
 
-/* Vendor mtk_wcn_stp_inband_reset(): 8 x 0x7f resync pattern followed
- * by an STP-task frame with a magic payload and its CRC16.  Used to
- * bring host and firmware STP sequence state back in sync.
- */
 static int use_inband_reset;
 module_param(use_inband_reset, int, 0644);
 MODULE_PARM_DESC(use_inband_reset, "Send the STP inband-resync packet after patch download");
 
+/* Vendor mtk_wcn_stp_inband_reset(): 8 x 0x7f resync pattern followed
+ * by an STP-task frame with a magic payload and its CRC16.  The
+ * firmware answers with a header-only STP frame, at which point both
+ * sides restart the sequence state.
+ */
 static void me173x_stp_inband_reset(void)
 {
 	static const u8 payload[] = {
 		0xc0, 0x01, 0xc0, 0xde, 0x3e, 0xd1, 0xa7, 0xef,
 	};
 	u16 crc = me173x_stp_crc16(payload, sizeof(payload));
-	u8 hdr[4];
+	unsigned long flags;
+	unsigned long deadline = jiffies + msecs_to_jiffies(500);
+	u8 hdr[4], seq, ack;
 	unsigned int k;
+	bool pending;
 
-	hdr[0] = 0x80;
-	hdr[1] = (5 /* STP task */ << 4) | ((sizeof(payload) >> 8) & 0x0f);
-	hdr[2] = sizeof(payload) & 0xff;
-	hdr[3] = hdr[0] + hdr[1] + hdr[2];
-
+	if (!g_stp.uart)
+		return;
 	mutex_lock(&g_stp_tx_lock);
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	g_stp.inband_rst_set = true;
+	seq = g_stp.txseq;
+	ack = g_stp.txack;
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+
+	hdr[0] = 0x80 | (seq << 3) | ack;
+	hdr[1] = (ME173X_STP_TYPE_STP << 4) | ((sizeof(payload) >> 8) & 0x0f);
+	hdr[2] = sizeof(payload) & 0xff;
+	hdr[3] = (hdr[0] + hdr[1] + hdr[2]) & 0xff;
 	for (k = 0; k < 8; k++)
 		me173x_uart_putc(g_stp.uart, 0x7f);
-	for (k = 0; k < 4; k++)
-		me173x_uart_putc(g_stp.uart, hdr[k]);
-	for (k = 0; k < sizeof(payload); k++)
-		me173x_uart_putc(g_stp.uart, payload[k]);
+	me173x_stp_write(g_stp.uart, hdr, sizeof(hdr));
+	me173x_stp_write(g_stp.uart, payload, sizeof(payload));
 	me173x_uart_putc(g_stp.uart, crc & 0xff);
 	me173x_uart_putc(g_stp.uart, crc >> 8);
 	mutex_unlock(&g_stp_tx_lock);
-	g_stp.seq = 0;
-	g_stp.ack = 0;
+
+	while (time_before(jiffies, deadline)) {
+		spin_lock_irqsave(&g_stp_state_lock, flags);
+		pending = g_stp.inband_rst_set;
+		spin_unlock_irqrestore(&g_stp_state_lock, flags);
+		if (!pending)
+			return;
+		msleep(10);
+	}
+	/* No answer: resync locally so the next exchange starts from a
+	 * known state instead of dropping every frame forever.
+	 */
+	me173x_stp_reset_state(&g_stp);
+	spin_lock_irqsave(&g_stp_state_lock, flags);
+	g_stp.inband_rst_set = false;
+	spin_unlock_irqrestore(&g_stp_state_lock, flags);
+	me173x_log("STP inband reset: no response from firmware\n");
 }
 
 static int stp_resync;
@@ -1024,7 +1465,7 @@ static int me173x_stp_resync_set(const char *val,
 		return ret;
 	if (stp_resync) {
 		me173x_stp_inband_reset();
-		me173x_log("STP resync requested by user, seq/ack reset\n");
+		me173x_log("STP resync requested by user\n");
 	}
 	return 0;
 }
@@ -1035,9 +1476,6 @@ static const struct kernel_param_ops me173x_stp_resync_ops = {
 module_param_cb(stp_resync, &me173x_stp_resync_ops, &stp_resync, 0644);
 MODULE_PARM_DESC(stp_resync, "Write 1 to send the STP inband resync packet");
 
-static int stp_arq;
-module_param(stp_arq, int, 0644);
-MODULE_PARM_DESC(stp_arq, "Retransmit STP frames until the chip acks the seq");
 
 static int me173x_uart_wmt_xchg(struct device *dev,
 				struct me173x_uart_stp *st,
@@ -1047,11 +1485,25 @@ static int me173x_uart_wmt_xchg(struct device *dev,
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
 	long info_before = atomic_read(&g_stp_info_frames);
+	struct me173x_stp_frame *stale, *tmp;
+	unsigned long flags;
+	int ret;
 
-	me173x_stp_send_frame(st, ME173X_STP_TYPE_WMT, cmd, cmd_len);
+	/* Drop responses left over from an earlier timed-out exchange so
+	 * each command sees its own event.
+	 */
+	spin_lock_irqsave(&g_wmt_rx_lock, flags);
+	list_for_each_entry_safe(stale, tmp, &g_wmt_rx_queue, list) {
+		list_del(&stale->list);
+		kfree(stale);
+	}
+	spin_unlock_irqrestore(&g_wmt_rx_lock, flags);
+
+	ret = me173x_stp_send_frame(st, ME173X_STP_TYPE_WMT, cmd, cmd_len);
+	if (ret < 0)
+		return ret;
 	while (time_before(jiffies, deadline)) {
 		struct me173x_stp_frame *fr = NULL;
-		unsigned long flags;
 
 		spin_lock_irqsave(&g_wmt_rx_lock, flags);
 		if (!list_empty(&g_wmt_rx_queue)) {
@@ -1179,7 +1631,7 @@ static int me173x_uart_patch_download(struct device *dev,
 	static const u8 query_baud_evt_115200[] = {
 		0x02, 0x04, 0x06, 0x00, 0x00, 0x02, 0x00, 0xC2, 0x01, 0x00,
 	};
-	static const u8 set_baud_cmd[] = {
+	u8 set_baud_cmd[] = {
 		0x01, 0x04, 0x05, 0x00, 0x01, 0x00, 0x09, 0x3D, 0x00,
 	};	/* 9 bytes: hdr + subtype + baud32 LE (MSB=flow off) */
 	static const u8 set_baud_evt[] = { 0x02, 0x04, 0x02, 0x00, 0x00, 0x01 };
@@ -1202,6 +1654,11 @@ static int me173x_uart_patch_download(struct device *dev,
 	struct me173x_uart_stp *st = &g_stp;
 	unsigned int pi;
 	int ret;
+
+	set_baud_cmd[5] = stp_baud & 0xff;
+	set_baud_cmd[6] = (stp_baud >> 8) & 0xff;
+	set_baud_cmd[7] = (stp_baud >> 16) & 0xff;
+	set_baud_cmd[8] = (stp_baud >> 24) & 0xff;
 
 	/* Reset the chip so its STP seq state and baud rate are
 	 * deterministic (ROM: seq 0, 115200).  The ROM does not
@@ -1329,8 +1786,7 @@ out_fw:
 	 * 115200 link, switch to 4000000 baud, then set STP UART mode
 	 * (vendor init_table_4/5).
 	 */
-	st->seq = 0;
-	st->ack = 0;
+	me173x_stp_reset_state(st);
 	/* Drain whatever the chip emits while booting (up to 2s of
 	 * quiet), then set STP mode before baud negotiation.
 	 */
@@ -1349,11 +1805,10 @@ out_fw:
 				   set_baud_evt, sizeof(set_baud_evt), 2000);
 	if (ret < 0)
 		return ret;
-	me173x_uart_set_baud(uart, 4000000);
+	me173x_uart_set_baud(uart, stp_baud);
 	mdelay(200);
-	st->seq = 0;
-	st->ack = 0;
-	me173x_log("UART patch: baud switched to 4000000\n");
+	me173x_stp_reset_state(st);
+	me173x_log("UART patch: baud switched to %d\n", stp_baud);
 
 	ret = me173x_uart_wmt_xchg(dev, st, set_stp_cmd,
 				   sizeof(set_stp_cmd),
@@ -1361,6 +1816,9 @@ out_fw:
 	if (ret < 0)
 		return ret;
 	me173x_log("UART patch: STP mode set\n");
+	me173x_stp_set_fullset(true);
+	/* The chip needs a moment to switch its STP mechanism. */
+	mdelay(30);
 
 
 	/* Accept either STP options report (default 0x11 or UART
@@ -1892,17 +2350,16 @@ static int me173x_wmt_func_ctrl(u8 drv_type, bool on)
 				    evt, sizeof(evt), 2000);
 }
 
+static int open_resync;
+module_param(open_resync, int, 0644);
+MODULE_PARM_DESC(open_resync, "Send the STP inband resync in hdev->open");
+
 static int me173x_bt_open(struct hci_dev *hdev)
 {
-	/* The polled STP transport can drift out of sequence after the
-	 * boot-time init burst; resync with the firmware before the HCI
-	 * core sends its Reset, otherwise the reset times out.
-	 */
-	me173x_stp_inband_reset();
-	/* Wait for the firmware's resync event to settle before the
-	 * HCI core queues its Reset.
-	 */
-	me173x_stp_wait_quiet(100, 600);
+	if (open_resync) {
+		me173x_stp_inband_reset();
+		me173x_stp_wait_quiet(100, 600);
+	}
 	return 0;
 }
 
@@ -1974,13 +2431,14 @@ static int me173x_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
 	}
 	payload[0] = type;
 	memcpy(payload + 1, skb->data, skb->len);
-	pr_debug("me173x-modem: BT TX type=%u len=%u %*ph\n", type,
-		skb->len, (int)min_t(unsigned int, skb->len, 16), skb->data);
-	me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_BT, payload,
-			      skb->len + 1);
+	if (stp_debug)
+		me173x_log("BT TX type %u len %u %*ph\n", type, skb->len,
+			   (int)min_t(unsigned int, skb->len, 16), skb->data);
+	ret = me173x_stp_send_frame(&g_stp, ME173X_STP_TYPE_BT, payload,
+				    skb->len + 1);
 	kfree(payload);
 	kfree_skb(skb);
-	return ret;
+	return ret < 0 ? ret : 0;
 }
 
 

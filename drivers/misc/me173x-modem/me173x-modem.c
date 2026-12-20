@@ -1835,6 +1835,10 @@ static int no_le;
 module_param(no_le, int, 0644);
 MODULE_PARM_DESC(no_le, "Hide LE support from the HCI core");
 
+static int no_hci;
+module_param(no_hci, int, 0644);
+MODULE_PARM_DESC(no_hci, "Do not register the HCI device (manual bring-up)");
+
 static int me173x_uart_patch_download(struct device *dev,
 				      void __iomem *uart)
 {
@@ -2583,6 +2587,13 @@ MODULE_PARM_DESC(open_delay_ms, "Delay in hdev->open before the HCI Reset");
 
 static int me173x_bt_open(struct hci_dev *hdev)
 {
+	/* Vendor BT_open() enables the WMT function on every open and
+	 * BT_close() disables it again: the cycle resets the BT core.
+	 */
+	int ret = me173x_wmt_func_ctrl(ME173X_WMT_DRV_BT, true);
+
+	if (ret)
+		me173x_log("BT open: WMT func on ret=%d\n", ret);
 	if (open_delay_ms)
 		msleep(open_delay_ms);
 	if (open_resync) {
@@ -2594,6 +2605,8 @@ static int me173x_bt_open(struct hci_dev *hdev)
 
 static int me173x_bt_close(struct hci_dev *hdev)
 {
+	/* Vendor BT_close() turns the WMT function off. */
+	me173x_wmt_func_ctrl(ME173X_WMT_DRV_BT, false);
 	return 0;
 }
 
@@ -3111,6 +3124,10 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 	me173x_log("BT func on ret=%d\n", ret);
 	if (ret)
 		return ret;
+	if (no_hci) {
+		me173x_log("HCI registration skipped (no_hci)\n");
+		return 0;
+	}
 
 	hdev = hci_alloc_dev();
 	if (!hdev) {

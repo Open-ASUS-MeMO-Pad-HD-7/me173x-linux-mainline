@@ -803,6 +803,9 @@ static void me173x_stp_wait_quiet(unsigned int quiet_ms,
 	}
 }
 
+static u8 g_wmt_last_evt[64];
+static int g_wmt_last_len;
+
 static int me173x_uart_wmt_xchg(struct device *dev,
 				struct me173x_uart_stp *st,
 				const u8 *cmd, unsigned int cmd_len,
@@ -837,12 +840,21 @@ static int me173x_uart_wmt_xchg(struct device *dev,
 			continue;
 		}
 
+		g_wmt_last_len = fr->len;
+		memcpy(g_wmt_last_evt, fr->data, min_t(unsigned int, fr->len, sizeof(g_wmt_last_evt)));
 		if (!evt_expect) {
 			if (fr->len != 5)
 				dev_info(dev, "UART WMT evt len=%d %*ph\n",
 					 fr->len,
 					 (int)min_t(unsigned int, fr->len, 32),
 					 fr->data);
+			kfree(fr);
+			return 0;
+		}
+		if (fr->len == evt_len && evt_len == 5 &&
+		    fr->data[0] == 0x02 && fr->data[1] == 0x06 &&
+		    fr->data[4] <= 1) {
+			/* func-ctrl status 0 (ok) or 1 (already on) */
 			kfree(fr);
 			return 0;
 		}
@@ -1746,7 +1758,7 @@ static const struct tty_operations me173x_gps_tty_ops = {
 /* WMT SET_REG write (opcode 8, op=1 write, type=1 reg), 1 register. */
 static int me173x_wmt_reg_write(u32 addr, u32 val, u32 mask)
 {
-	static const u8 evt[8] = { 0x02, 0x08, 0x04, 0x00, 0x00, 0x01, 0x00, 0x01 };
+	static const u8 evt[8] = { 0x02, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01 };
 	u8 cmd[20] = {
 		0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
 	};

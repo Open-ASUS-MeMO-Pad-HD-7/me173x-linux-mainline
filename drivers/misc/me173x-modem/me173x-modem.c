@@ -42,6 +42,9 @@
 #include <linux/pci.h>
 #include <linux/proc_fs.h>
 #include <linux/vmalloc.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-ioctl.h>
+#include <media/v4l2-fh.h>
 #include <linux/uaccess.h>
 #include <linux/kfifo.h>
 #include <linux/tty.h>
@@ -716,6 +719,9 @@ static void me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
 		me173x_uart_putc(st->uart, payload[k]);
 	me173x_uart_putc(st->uart, crc & 0xff);
 	me173x_uart_putc(st->uart, crc >> 8);
+	if (type == ME173X_STP_TYPE_GPS)
+		me173x_log("GPS TX len %u seq %u ack %u\n", len,
+			   st->seq, st->ack);
 	st->seq = (st->seq + 1) & 7;
 	mutex_unlock(&g_stp_tx_lock);
 }
@@ -723,6 +729,11 @@ static void me173x_stp_send_frame(struct me173x_uart_stp *st, u8 type,
 static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 {
 	g_stp_last_rx = jiffies;
+
+	if (!len) {
+		me173x_log("STP ack frame type %u ack %u\n", type, g_stp.ack);
+		return;
+	}
 
 	switch (type) {
 	case ME173X_STP_TYPE_WMT: {
@@ -1958,6 +1969,153 @@ static int me173x_wmt_reg_write(u32 addr, u32 val, u32 mask)
 	return ret;
 }
 
+/* ---- FM radio via V4L2 (/dev/radio0) ---- */
+#define ME173X_FM_FREQ_MIN	1400000U	/* 87.5 MHz in 62.5 Hz units */
+#define ME173X_FM_FREQ_MAX	1728000U	/* 108 MHz */
+
+static struct v4l2_device g_fm_v4l2_dev;
+static struct video_device *g_fm_vdev;
+static struct mutex g_fm_lock;
+static unsigned int g_fm_freq = ME173X_FM_FREQ_MIN;
+static unsigned int g_fm_audmode = V4L2_TUNER_MODE_STEREO;
+
+static int me173x_fm_querycap(struct file *file, void *priv,
+			      struct v4l2_capability *cap)
+{
+	strscpy(cap->driver, "me173x-fm", sizeof(cap->driver));
+	strscpy(cap->card, "MT6628 FM Radio", sizeof(cap->card));
+	cap->device_caps = V4L2_CAP_RADIO | V4L2_CAP_TUNER;
+	cap->capabilities = cap->device_caps | V4L2_CAP_DEVICE_CAPS;
+	return 0;
+}
+
+static int me173x_fm_g_tuner(struct file *file, void *priv,
+			    struct v4l2_tuner *t)
+{
+	if (t->index)
+		return -EINVAL;
+	strscpy(t->name, "FM", sizeof(t->name));
+	t->type = V4L2_TUNER_RADIO;
+	t->capability = V4L2_TUNER_CAP_LOW | V4L2_TUNER_CAP_STEREO |
+			V4L2_TUNER_CAP_RDS | V4L2_TUNER_CAP_FREQ_BANDS;
+	t->rangelow = ME173X_FM_FREQ_MIN;
+	t->rangehigh = ME173X_FM_FREQ_MAX;
+	t->rxsubchans = V4L2_TUNER_SUB_MONO | V4L2_TUNER_SUB_STEREO;
+	t->audmode = g_fm_audmode;
+	t->signal = 0xffff;	/* TODO(fm): read RSSI from the chip */
+	return 0;
+}
+
+static int me173x_fm_s_tuner(struct file *file, void *priv,
+			    const struct v4l2_tuner *t)
+{
+	if (t->index)
+		return -EINVAL;
+	g_fm_audmode = t->audmode;
+	/* TODO(fm): send audio-mode command over STP type 1 */
+	return 0;
+}
+
+static int me173x_fm_g_frequency(struct file *file, void *priv,
+				struct v4l2_frequency *f)
+{
+	f->type = V4L2_TUNER_RADIO;
+	f->frequency = g_fm_freq;
+	return 0;
+}
+
+static int me173x_fm_s_frequency(struct file *file, void *priv,
+				const struct v4l2_frequency *f)
+{
+	if (f->type != V4L2_TUNER_RADIO)
+		return -EINVAL;
+	if (f->frequency < ME173X_FM_FREQ_MIN ||
+	    f->frequency > ME173X_FM_FREQ_MAX)
+		return -EINVAL;
+	g_fm_freq = f->frequency;
+	/* TODO(fm): tune command over STP type 1 */
+	return 0;
+}
+
+static const struct v4l2_ioctl_ops me173x_fm_ioctl_ops = {
+	.vidioc_querycap = me173x_fm_querycap,
+	.vidioc_g_tuner = me173x_fm_g_tuner,
+	.vidioc_s_tuner = me173x_fm_s_tuner,
+	.vidioc_g_frequency = me173x_fm_g_frequency,
+	.vidioc_s_frequency = me173x_fm_s_frequency,
+};
+
+static int me173x_fm_open(struct file *file)
+{
+	return v4l2_fh_open(file);
+}
+
+static int me173x_fm_release(struct file *file)
+{
+	return v4l2_fh_release(file);
+}
+
+static const struct v4l2_file_operations me173x_fm_fops = {
+	.owner = THIS_MODULE,
+	.open = me173x_fm_open,
+	.release = me173x_fm_release,
+	.unlocked_ioctl = video_ioctl2,
+};
+
+static int me173x_fm_probe_pci(struct pci_dev *pdev)
+{
+	int ret;
+
+	mutex_init(&g_fm_lock);
+	ret = me173x_wmt_func_ctrl(ME173X_WMT_DRV_FM, true);
+	if (ret) {
+		me173x_log("FM func on failed %d\n", ret);
+		return ret;
+	}
+	ret = v4l2_device_register(&pdev->dev, &g_fm_v4l2_dev);
+	if (ret)
+		goto err_func;
+
+	g_fm_vdev = video_device_alloc();
+	if (!g_fm_vdev) {
+		ret = -ENOMEM;
+		goto err_v4l2;
+	}
+	strscpy(g_fm_vdev->name, "MT6628 FM radio", sizeof(g_fm_vdev->name));
+	g_fm_vdev->v4l2_dev = &g_fm_v4l2_dev;
+	g_fm_vdev->fops = &me173x_fm_fops;
+	g_fm_vdev->ioctl_ops = &me173x_fm_ioctl_ops;
+	g_fm_vdev->release = video_device_release;
+	g_fm_vdev->lock = &g_fm_lock;
+	g_fm_vdev->device_caps = V4L2_CAP_RADIO | V4L2_CAP_TUNER;
+
+	ret = video_register_device(g_fm_vdev, VFL_TYPE_RADIO, -1);
+	if (ret) {
+		video_device_release(g_fm_vdev);
+		g_fm_vdev = NULL;
+		goto err_v4l2;
+	}
+	me173x_log("FM radio registered (/dev/radio0)\n");
+	return 0;
+
+err_v4l2:
+	v4l2_device_unregister(&g_fm_v4l2_dev);
+err_func:
+	me173x_wmt_func_ctrl(ME173X_WMT_DRV_FM, false);
+	return ret;
+}
+
+static void me173x_fm_remove_pci(struct pci_dev *pdev)
+{
+	if (g_fm_vdev) {
+		video_unregister_device(g_fm_vdev);
+		g_fm_vdev = NULL;
+	}
+	v4l2_device_unregister(&g_fm_v4l2_dev);
+	me173x_wmt_func_ctrl(ME173X_WMT_DRV_FM, false);
+	me173x_log("FM radio removed\n");
+}
+
 static int me173x_gps_probe_pci(struct pci_dev *pdev)
 {
 	int ret;
@@ -2117,8 +2275,7 @@ static int me173x_pci_probe(struct pci_dev *pdev,
 	case 0x0003:
 		return me173x_gps_probe_pci(pdev);
 	case 0x0004:
-		me173x_log("FM function present (V4L2 TODO)\n");
-		return -ENODEV;
+		return me173x_fm_probe_pci(pdev);
 	default:
 		return -ENODEV;
 	}
@@ -2130,6 +2287,8 @@ static void me173x_pci_remove(struct pci_dev *pdev)
 		me173x_bt_remove_pci(pdev);
 	else if (pdev->device == 0x0003)
 		me173x_gps_remove_pci(pdev);
+	else if (pdev->device == 0x0004)
+		me173x_fm_remove_pci(pdev);
 }
 
 static const struct pci_device_id me173x_pci_ids[] = {

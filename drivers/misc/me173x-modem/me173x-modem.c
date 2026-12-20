@@ -555,6 +555,312 @@ static void me173x_uart_send_stp(void __iomem *uart, const u8 *payload,
 		4, hdr, len, payload, crc);
 }
 
+
+/* ---- STP over UART with seq/ack (vendor stp_core fullset mode) ---- */
+struct me173x_uart_stp {
+	void __iomem *uart;
+	u8 seq;
+	u8 ack;
+};
+
+static void me173x_uart_stp_send(struct me173x_uart_stp *st,
+				  const u8 *payload, unsigned int len)
+{
+	u8 hdr[4];
+	u16 crc = me173x_stp_crc16(payload, len);
+	unsigned int k;
+
+	hdr[0] = 0x80 | (st->seq << 3) | st->ack;
+	hdr[1] = (4 << 4) | ((len >> 8) & 0x0f);	/* type 4 = WMT */
+	hdr[2] = len & 0xff;
+	hdr[3] = hdr[0] + hdr[1] + hdr[2];
+	for (k = 0; k < 4; k++)
+		me173x_uart_putc(st->uart, hdr[k]);
+	for (k = 0; k < len; k++)
+		me173x_uart_putc(st->uart, payload[k]);
+	me173x_uart_putc(st->uart, crc & 0xff);
+	me173x_uart_putc(st->uart, crc >> 8);
+	st->seq = (st->seq + 1) & 7;
+}
+
+static int me173x_uart_recv_byte(struct me173x_uart_stp *st,
+				 unsigned long deadline)
+{
+	while (time_before(jiffies, deadline)) {
+		if (readl(st->uart + 0x14) & 1)
+			return readl(st->uart + 0x00) & 0xff;
+		udelay(50);
+	}
+	return -ETIMEDOUT;
+}
+
+/* Receive one STP frame.  Returns payload length (>=0), or -ETIMEDOUT.
+ * Ack-only frames (len 0) return 0.  CRC bytes are consumed but not
+ * verified (the ROM sends zero CRC placeholders).
+ */
+static int me173x_uart_stp_recv(struct me173x_uart_stp *st, u8 *payload,
+				unsigned int cap, u8 *type_out,
+				unsigned int timeout_ms)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+	int b0, b1, b2, b3, len, i;
+
+	do {
+		b0 = me173x_uart_recv_byte(st, deadline);
+		if (b0 < 0)
+			return -ETIMEDOUT;
+	} while (!(b0 & 0x80));
+
+	b1 = me173x_uart_recv_byte(st, deadline);
+	b2 = me173x_uart_recv_byte(st, deadline);
+	b3 = me173x_uart_recv_byte(st, deadline);
+	if (b1 < 0 || b2 < 0 || b3 < 0)
+		return -ETIMEDOUT;
+	(void)b3;
+
+	*type_out = (b1 >> 4) & 0xf;
+	st->ack = (b0 >> 3) & 7;
+	len = ((b1 & 0xf) << 8) | b2;
+	if (len > cap)
+		return -EOVERFLOW;
+	for (i = 0; i < len; i++) {
+		int c = me173x_uart_recv_byte(st, deadline);
+
+		if (c < 0)
+			return -ETIMEDOUT;
+		payload[i] = c;
+	}
+	for (i = 0; i < 2; i++) {
+		if (me173x_uart_recv_byte(st, deadline) < 0)
+			return -ETIMEDOUT;
+	}
+	return len;
+}
+
+static int me173x_uart_wmt_xchg(struct device *dev,
+				struct me173x_uart_stp *st,
+				const u8 *cmd, unsigned int cmd_len,
+				const u8 *evt_expect, unsigned int evt_len,
+				unsigned int timeout_ms)
+{
+	u8 payload[64];
+	u8 type;
+	int len, tries;
+
+	me173x_uart_stp_send(st, cmd, cmd_len);
+	for (tries = 0; tries < 8; tries++) {
+		memset(payload, 0, sizeof(payload));
+		len = me173x_uart_stp_recv(st, payload, sizeof(payload),
+					   &type, timeout_ms);
+		if (len < 0) {
+			dev_info(dev, "UART WMT xchg timeout (cmd %*ph)\n",
+				 min_t(unsigned int, cmd_len, 10), cmd);
+			return len;
+		}
+		if (len == 0)
+			continue;	/* ack-only frame */
+		if (type != 4) {
+			dev_info(dev, "UART WMT xchg unexpected type %u len %d\n",
+				 type, len);
+			continue;
+		}
+		if (evt_expect) {
+			if (len != (int)evt_len ||
+			    memcmp(payload, evt_expect, evt_len)) {
+				dev_info(dev,
+					 "UART WMT evt mismatch got %d bytes %*ph expect %*ph\n",
+					 len, len, payload,
+					 (int)evt_len, evt_expect);
+				return -EIO;
+			}
+		}
+		return len;
+	}
+	dev_info(dev, "UART WMT xchg: no data frame\n");
+	return -ETIMEDOUT;
+}
+
+static void me173x_uart_set_baud(void __iomem *uart, unsigned int baud)
+{
+	unsigned int quot = DIV_ROUND_UP(26000000, 256 * baud);
+	unsigned int sc, frac, sp;
+
+	if (!quot)
+		quot = 1;
+	sc = 26000000 / (baud * quot) - 1;
+	frac = ((26000000u * 100) / baud / quot) % 100;
+	sp = sc * frac / 100;
+
+	writel(0x80, uart + 0x0c);
+	writel(quot & 0xff, uart + 0x00);
+	writel((quot >> 8) & 0xff, uart + 0x04);
+	writel(0x03, uart + 0x0c);
+	if (baud > 115200) {
+		writel(0x03, uart + 0x24);
+		writel(sc, uart + 0x28);
+		writel(sp, uart + 0x2c);
+	} else {
+		writel(0, uart + 0x24);
+	}
+	writel(0x07, uart + 0x08);
+}
+
+/* Vendor mt6628_patch_dwn(): PATCH_ADDRESS, then per-patch
+ * PATCH_P_ADDRESS (address = patchVer bytes at header offset 24),
+ * then the body (file minus 28-byte header) in 1000-byte fragments.
+ */
+static const u8 me173x_patch_address_cmd[] = {
+	0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
+	0xD4, 0x01, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x00,
+	0xff, 0xff, 0xff, 0xff,
+};
+static const u8 me173x_patch_p_address_cmd[] = {
+	0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
+	0x48, 0x03, 0x09, 0xF0, 0x00, 0x00, 0x00, 0x00,
+	0xff, 0xff, 0xff, 0xff,
+};
+static const u8 me173x_patch_address_evt[] = {
+	0x02, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01,
+};
+static const u8 me173x_patch_frag_evt[] = { 0x02, 0x01, 0x01, 0x00, 0x00 };
+
+static int me173x_uart_patch_download(struct device *dev,
+				      void __iomem *uart)
+{
+	static const char *const patch_names[] = {
+		"mt6628/mt6628_patch_e2_0_hdr.bin",
+		"mt6628/mt6628_patch_e2_1_hdr.bin",
+	};
+	static const u8 query_baud_cmd[] = { 0x01, 0x04, 0x01, 0x00, 0x02 };
+	static const u8 query_baud_evt_115200[] = {
+		0x02, 0x04, 0x06, 0x00, 0x00, 0x02, 0x00, 0xC2, 0x01, 0x00,
+	};
+	static const u8 set_baud_cmd[] = {
+		0x01, 0x04, 0x05, 0x00, 0x01, 0x00, 0x09, 0x3D, 0x00, 0x00,
+	};	/* 4000000 baud LE, no flow control */
+	static const u8 set_baud_evt[] = { 0x02, 0x04, 0x02, 0x00, 0x00, 0x01 };
+	static const u8 query_baud_evt_4m[] = {
+		0x02, 0x04, 0x06, 0x00, 0x00, 0x02, 0x00, 0x09, 0x3D, 0x00,
+	};
+	static const u8 reset_cmd[] = { 0x01, 0x07, 0x01, 0x00, 0x04 };
+	static const u8 reset_evt[] = { 0x02, 0x07, 0x01, 0x00, 0x00 };
+	struct me173x_uart_stp st = { .uart = uart, .seq = 0, .ack = 0 };
+	unsigned int pi;
+	int ret;
+
+	me173x_uart_set_baud(uart, 115200);
+	ret = me173x_uart_wmt_xchg(dev, &st, query_baud_cmd,
+				   sizeof(query_baud_cmd),
+				   query_baud_evt_115200,
+				   sizeof(query_baud_evt_115200), 2000);
+	if (ret < 0)
+		return ret;
+	dev_info(dev, "UART patch: chip at 115200\n");
+
+	ret = me173x_uart_wmt_xchg(dev, &st, set_baud_cmd,
+				   sizeof(set_baud_cmd),
+				   set_baud_evt, sizeof(set_baud_evt), 2000);
+	if (ret < 0)
+		return ret;
+	me173x_uart_set_baud(uart, 4000000);
+	/* let the chip switch its side */
+	mdelay(50);
+	ret = me173x_uart_wmt_xchg(dev, &st, query_baud_cmd,
+				   sizeof(query_baud_cmd),
+				   query_baud_evt_4m,
+				   sizeof(query_baud_evt_4m), 2000);
+	if (ret < 0)
+		return ret;
+	dev_info(dev, "UART patch: baud switched to 4000000\n");
+
+	for (pi = 0; pi < ARRAY_SIZE(patch_names); pi++) {
+		const struct firmware *fw;
+		const u8 *body;
+		unsigned int body_len, off, frag_no = 0, frag_total;
+		u8 pcmd[20];
+
+		ret = request_firmware(&fw, patch_names[pi], dev);
+		if (ret) {
+			dev_err(dev, "UART patch: request_firmware(%s) failed %d\n",
+				patch_names[pi], ret);
+			return ret;
+		}
+		if (fw->size < 28) {
+			dev_err(dev, "UART patch: %s too small (%zu)\n",
+				patch_names[pi], fw->size);
+			release_firmware(fw);
+			return -EINVAL;
+		}
+		body = fw->data + 28;
+		body_len = fw->size - 28;
+
+		ret = me173x_uart_wmt_xchg(dev, &st, me173x_patch_address_cmd,
+					   sizeof(me173x_patch_address_cmd),
+					   me173x_patch_address_evt,
+					   sizeof(me173x_patch_address_evt),
+					   2000);
+		if (ret < 0)
+			goto out_fw;
+
+		memcpy(pcmd, me173x_patch_p_address_cmd, sizeof(pcmd));
+		memcpy(pcmd + 12, fw->data + 24, 4);
+		dev_info(dev, "UART patch %s: addr=%*ph body=%u\n",
+			 patch_names[pi], 4, fw->data + 24, body_len);
+		ret = me173x_uart_wmt_xchg(dev, &st, pcmd, sizeof(pcmd),
+					   me173x_patch_address_evt,
+					   sizeof(me173x_patch_address_evt),
+					   2000);
+		if (ret < 0)
+			goto out_fw;
+
+		frag_total = (body_len + 999) / 1000;
+		for (off = 0; off < body_len; off += 1000) {
+			unsigned int frag_len = min(body_len - off, 1000u);
+			unsigned int len = 1 + frag_len;
+			u8 *pkt = kmalloc(5 + frag_len, GFP_KERNEL);
+
+			if (!pkt) {
+				ret = -ENOMEM;
+				goto out_fw;
+			}
+			pkt[0] = 0x01;
+			pkt[1] = len & 0xff;
+			pkt[2] = (len >> 8) & 0xff;
+			pkt[3] = 0x00;
+			pkt[4] = (off + frag_len >= body_len) ? 3 :
+				 (frag_no == 0 ? 1 : 2);
+			memcpy(pkt + 5, body + off, frag_len);
+			ret = me173x_uart_wmt_xchg(dev, &st, pkt,
+						   5 + frag_len,
+						   me173x_patch_frag_evt,
+						   sizeof(me173x_patch_frag_evt),
+						   3000);
+			kfree(pkt);
+			if (ret < 0) {
+				dev_err(dev, "UART patch %s frag %u/%u failed %d\n",
+					patch_names[pi], frag_no,
+					frag_total, ret);
+				goto out_fw;
+			}
+			frag_no++;
+		}
+		dev_info(dev, "UART patch %s downloaded (%u frags)\n",
+			 patch_names[pi], frag_no);
+out_fw:
+		release_firmware(fw);
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = me173x_uart_wmt_xchg(dev, &st, reset_cmd, sizeof(reset_cmd),
+				   reset_evt, sizeof(reset_evt), 2000);
+	if (ret < 0)
+		return ret;
+	dev_info(dev, "UART patch: chip reset done, firmware running\n");
+	/* keep seq/ack state in st for later stages via static storage */
+	return 0;
+}
+
 #define ME173X_PERI_BASE	0x10003000	/* MT8125 PERICFG phys;
 					 * vendor 0xF0003000 is their
 					 * static virt mapping */
@@ -572,11 +878,12 @@ static void me173x_uart_send_stp(void __iomem *uart, const u8 *payload,
 #define ME173X_STAGE_SDIO_DUMP	(1 << 3)
 #define ME173X_STAGE_SDIO_EN	(1 << 4)
 #define ME173X_STAGE_SDIO_XCH	(1 << 5)
+#define ME173X_STAGE_UART_PATCH	(1 << 6)
 
 static int stage_mask = -1;
 module_param(stage_mask, int, 0644);
 MODULE_PARM_DESC(stage_mask,
-		 "Bitmask of bring-up stages to run: 1=PERI gate, 2=GPIO mux, 4=UART init/listen/sweep TX, 8=SDIO dump, 16=SDIO enable, 32=STP exchanges (default -1 = all)");
+		 "Bitmask of bring-up stages to run: 1=PERI gate, 2=GPIO mux, 4=UART init/listen/sweep TX, 8=SDIO dump, 16=SDIO enable, 32=STP exchanges, 64=UART patch download (default -1 = all)");
 
 static bool me173x_stage_on(int bit)
 {
@@ -719,6 +1026,11 @@ static void me173x_uart_probe(struct device *dev)
 	writel(0, uart + 0x04);
 	writel(0x03, uart + 0x10);
 
+	if (me173x_stage_on(ME173X_STAGE_UART_PATCH)) {
+		int pret = me173x_uart_patch_download(dev, uart);
+
+		dev_info(dev, "UART patch download ret=%d\n", pret);
+	} else
 	/* Listen at 115200 (divisor 14 from 26 MHz), then at 4 Mbaud
 	 * with the MTK highspeed register (quot 1, 6 samples).
 	 */

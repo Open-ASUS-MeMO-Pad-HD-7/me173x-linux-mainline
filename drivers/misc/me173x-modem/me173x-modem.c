@@ -722,6 +722,8 @@ static const u8 me173x_patch_address_evt[] = {
 };
 static const u8 me173x_patch_frag_evt[] = { 0x02, 0x01, 0x01, 0x00, 0x00 };
 
+static void me173x_combo_reset(struct device *dev);
+
 static int me173x_uart_patch_download(struct device *dev,
 				      void __iomem *uart)
 {
@@ -746,30 +748,14 @@ static int me173x_uart_patch_download(struct device *dev,
 	unsigned int pi;
 	int ret;
 
+	/* Reset the chip so its STP seq state and baud rate are
+	 * deterministic (ROM: seq 0, 115200).  The ROM does not
+	 * answer QUERY_BAUD/SET_BAUD (those are firmware commands);
+	 * it accepts PATCH_ADDRESS directly, so download at 115200.
+	 */
+	me173x_combo_reset(dev);
+	mdelay(200);
 	me173x_uart_set_baud(uart, 115200);
-	ret = me173x_uart_wmt_xchg(dev, &st, query_baud_cmd,
-				   sizeof(query_baud_cmd),
-				   query_baud_evt_115200,
-				   sizeof(query_baud_evt_115200), 2000);
-	if (ret < 0)
-		return ret;
-	dev_info(dev, "UART patch: chip at 115200\n");
-
-	ret = me173x_uart_wmt_xchg(dev, &st, set_baud_cmd,
-				   sizeof(set_baud_cmd),
-				   set_baud_evt, sizeof(set_baud_evt), 2000);
-	if (ret < 0)
-		return ret;
-	me173x_uart_set_baud(uart, 4000000);
-	/* let the chip switch its side */
-	mdelay(50);
-	ret = me173x_uart_wmt_xchg(dev, &st, query_baud_cmd,
-				   sizeof(query_baud_cmd),
-				   query_baud_evt_4m,
-				   sizeof(query_baud_evt_4m), 2000);
-	if (ret < 0)
-		return ret;
-	dev_info(dev, "UART patch: baud switched to 4000000\n");
 
 	for (pi = 0; pi < ARRAY_SIZE(patch_names); pi++) {
 		const struct firmware *fw;

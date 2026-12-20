@@ -555,7 +555,9 @@ static void me173x_uart_send_stp(void __iomem *uart, const u8 *payload,
 		4, hdr, len, payload, crc);
 }
 
-#define ME173X_PERI_BASE	0xF0003000
+#define ME173X_PERI_BASE	0x10003000	/* MT8125 PERICFG phys;
+					 * vendor 0xF0003000 is their
+					 * static virt mapping */
 #define ME173X_PERI_PDN0_CLR	0x0010
 #define ME173X_PERI_PDN0_STA	0x0018
 #define ME173X_UART2_BASE	0x11008000

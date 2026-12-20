@@ -695,13 +695,11 @@ static void me173x_uart_set_baud(void __iomem *uart, unsigned int baud)
 	writel(quot & 0xff, uart + 0x00);
 	writel((quot >> 8) & 0xff, uart + 0x04);
 	writel(0x03, uart + 0x0c);
-	if (baud > 115200) {
-		writel(0x03, uart + 0x24);
-		writel(sc, uart + 0x28);
-		writel(sp, uart + 0x2c);
-	} else {
-		writel(0, uart + 0x24);
-	}
+	/* 8250_mtk highspeed formula for baud >= 115200 (quot is 1
+	 * there; HS register carries the fractional divisor). */
+	writel(0x03, uart + 0x24);
+	writel(sc, uart + 0x28);
+	writel(sp, uart + 0x2c);
 	writel(0x07, uart + 0x08);
 }
 

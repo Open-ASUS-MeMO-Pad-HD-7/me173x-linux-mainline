@@ -660,8 +660,15 @@ static int me173x_uart_wmt_xchg(struct device *dev,
 		if (len == 0)
 			continue;	/* ack-only frame */
 		if (type != 4) {
-			dev_info(dev, "UART WMT xchg unexpected type %u len %d\n",
-				 type, len);
+			dev_info(dev, "UART STP frame type %u len %d: %*ph\n",
+				 type, len, (int)min_t(int, len, 48), payload);
+			/* After the last patch fragment the chip sends
+			 * STP info frames instead of the fragment EVT;
+			 * treat them as segment completion.
+			 */
+			if (type == 5 && evt_len == 5 && evt_expect &&
+			    evt_expect[0] == 0x02 && evt_expect[1] == 0x01)
+				return len;
 			continue;
 		}
 		if (evt_expect) {

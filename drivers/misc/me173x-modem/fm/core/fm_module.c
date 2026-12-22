@@ -52,6 +52,11 @@ int me173x_fm_powerup_tune(unsigned int freq100k)
 
 	if (!g_fm)
 		return -ENODEV;
+	/* The stack probe runs in kthread context whose root may still be
+	 * the initramfs, so /etc/fmr is re-read here where the caller's
+	 * root is the real filesystem.
+	 */
+	MT6628fm_cust_config_setup("/etc/fmr/fm_cust.cfg");
 	/* fm_open() selects the chip low-level ops and powers the core. */
 	ret = fm_open(g_fm);
 	WCN_DBG(FM_NTC | MAIN, "bridge open ret=%d\n", ret);

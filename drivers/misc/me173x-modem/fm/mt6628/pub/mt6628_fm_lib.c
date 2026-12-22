@@ -697,6 +697,12 @@ static fm_bool mt6628_SetFreq(fm_u16 freq)
     }
 
     WCN_DBG(FM_DBG | CHIP, "set freq to %d ok\n", freq);
+    {
+        fm_u16 rssi_reg = 0;
+
+        mt6628_read(FM_RSSI_IND, &rssi_reg);
+        WCN_DBG(FM_NTC | CHIP, "post-tune rssi reg=0x%x\n", rssi_reg);
+    }
 
    /* if (rssi_th_set == fm_false) {
         mt6628_set_RSSITh(MT6628fm_cust_config_fetch(FM_CFG_RX_RSSI_TH_LONG), MT6628fm_cust_config_fetch(FM_CFG_RX_RSSI_TH_SHORT));

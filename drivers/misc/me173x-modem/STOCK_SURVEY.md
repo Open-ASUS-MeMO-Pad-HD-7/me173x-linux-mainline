@@ -156,3 +156,14 @@ patch/ROM mismatch.
 
 The stock FM char device (`/dev/fm`, major 193) is created by the stack
 but udev has no class for it; node has to be made manually if needed.
+
+## WLAN driver survey
+
+`mediatek/kernel/drivers/combo/drv_wlan/mt6628` is a complete legacy
+SDIO WiFi driver built as `wlan.ko`: `gl_init`, `gl_cfg80211`,
+`gl_wext`, P2P (`gl_p2p*`), HIF-SDIO, and `platform.c`.  It has its own
+MLME inside the chip firmware; userspace is the stock
+`wpa_supplicant`.  Power comes from `mtk_wcn_wmt_func_on(WIFI)` and the
+SDIO HIF; the WiFi EINT is a board GPIO.  Our mainline driver currently
+only has a cfg80211 skeleton, so this tree is the reference for a
+future port.

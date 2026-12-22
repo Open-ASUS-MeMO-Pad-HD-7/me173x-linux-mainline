@@ -3033,6 +3033,33 @@ extern int me173x_fm_stack_init(void);
 extern void me173x_fm_stack_exit(void);
 extern int me173x_fm_powerup_tune(unsigned int freq100k);
 extern int me173x_fm_powerdown_bridge(void);
+extern int me173x_fm_reg_read(unsigned short addr, unsigned short *val);
+extern int me173x_fm_reg_write(unsigned short addr, unsigned short val);
+
+static int fm_reg;
+static int me173x_fm_reg_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int addr, wval;
+	unsigned short rd = 0;
+	int ret;
+
+	if (sscanf(val, "%x:%x", &addr, &wval) == 2) {
+		ret = me173x_fm_reg_write(addr, wval);
+		me173x_log("fm_reg write 0x%x=0x%x ret=%d\n", addr, wval, ret);
+		return 0;
+	}
+	if (sscanf(val, "%x", &addr) != 1)
+		return -EINVAL;
+	ret = me173x_fm_reg_read(addr, &rd);
+	me173x_log("fm_reg read 0x%x=0x%x ret=%d\n", addr, rd, ret);
+	return 0;
+}
+static const struct kernel_param_ops me173x_fm_reg_ops = {
+	.set = me173x_fm_reg_set,
+	.get = param_get_int,
+};
+module_param_cb(fm_reg, &me173x_fm_reg_ops, &fm_reg, 0644);
+MODULE_PARM_DESC(fm_reg, "Read (addr) or write (addr:value) an FM register");
 
 static unsigned int fm_tune_freq;
 static int me173x_fm_tune_set(const char *val, const struct kernel_param *kp)
@@ -3329,7 +3356,12 @@ static int me173x_bt_probe_pci(struct pci_dev *pdev)
 		me173x_log("hci_alloc_dev failed\n");
 		return -ENOMEM;
 	}
-	hdev->bus = 0;
+	/* Present the controller as the PCI Bluetooth function it is,
+	 * so userspace sees it under the PCI device, not as a virtual
+	 * controller "from nowhere".
+	 */
+	hdev->bus = HCI_PCI;
+	SET_HCIDEV_DEV(hdev, &pdev->dev);
 	hdev->open = me173x_bt_open;
 	hdev->close = me173x_bt_close;
 	hdev->flush = me173x_bt_flush;

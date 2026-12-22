@@ -197,6 +197,20 @@ fm_s32 fm_wholechip_rst_cb(fm_s32 sta)
 }
 
 
+fm_s32 me173x_fm_reg_read(fm_u16 addr, fm_u16 *val)
+{
+    if (!fm_low_ops.bi.read)
+        return -1;
+    return fm_low_ops.bi.read(addr, val);
+}
+
+fm_s32 me173x_fm_reg_write(fm_u16 addr, fm_u16 val)
+{
+    if (!fm_low_ops.bi.write)
+        return -1;
+    return fm_low_ops.bi.write(addr, val);
+}
+
 fm_s32 fm_open(struct fm *fmp)
 {
     fm_s32 ret = 0;

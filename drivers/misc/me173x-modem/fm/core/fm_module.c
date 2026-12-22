@@ -68,13 +68,30 @@ int me173x_fm_powerup_tune(unsigned int freq100k)
 		return ret;
 	ret = fm_tune(g_fm, &parm);
 	WCN_DBG(FM_NTC | MAIN, "bridge tune ret=%d\n", ret);
+	if (!ret)
+		fm_rds_onoff(g_fm, 1);
 	return ret;
+}
+
+int me173x_fm_rds_on(int on)
+{
+	if (!g_fm)
+		return -ENODEV;
+	return fm_rds_onoff(g_fm, on ? 1 : 0);
+}
+
+int me173x_fm_rds_read(void __user *buf, unsigned int len)
+{
+	if (!g_fm)
+		return -ENODEV;
+	return fm_rds_read(g_fm, (fm_s8 *)buf, len);
 }
 
 int me173x_fm_powerdown_bridge(void)
 {
 	if (!g_fm)
 		return -ENODEV;
+	fm_rds_onoff(g_fm, 0);
 	fm_powerdown(g_fm);
 	return fm_close(g_fm);
 }

@@ -3034,6 +3034,7 @@ extern int me173x_fm_stack_init(void);
 extern void me173x_fm_stack_exit(void);
 extern int me173x_fm_powerup_tune(unsigned int freq100k);
 extern int me173x_fm_powerdown_bridge(void);
+extern int me173x_fm_rds_read(void __user *buf, unsigned int len);
 extern int me173x_fm_reg_read(unsigned short addr, unsigned short *val);
 extern int me173x_fm_reg_write(unsigned short addr, unsigned short val);
 
@@ -3190,10 +3191,17 @@ static int me173x_fm_release(struct file *file)
 	return v4l2_fh_release(file);
 }
 
+static ssize_t me173x_fm_read(struct file *file, char __user *buf,
+			      size_t count, loff_t *ppos)
+{
+	return me173x_fm_rds_read(buf, count);
+}
+
 static const struct v4l2_file_operations me173x_fm_fops = {
 	.owner = THIS_MODULE,
 	.open = me173x_fm_open,
 	.release = me173x_fm_release,
+	.read = me173x_fm_read,
 	.unlocked_ioctl = video_ioctl2,
 };
 

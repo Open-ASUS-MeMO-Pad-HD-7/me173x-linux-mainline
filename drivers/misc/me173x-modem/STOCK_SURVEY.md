@@ -167,3 +167,26 @@ MLME inside the chip firmware; userspace is the stock
 SDIO HIF; the WiFi EINT is a board GPIO.  Our mainline driver currently
 only has a cfg80211 skeleton, so this tree is the reference for a
 future port.
+
+## Datasheets and firmware artifacts
+
+Documents read (in the project root): MT6628Q datasheet v1.3 (identical
+copy in MT6628Q.PDF), MT6628T datasheet v1.2b (adds power-domain and
+ordering sections), application note v1.0, performance report, QVL.
+
+Key facts: one 32-bit RISC CPU manages the subsystems, with separate
+FM and GPS DSPs; BT/FM/GPS use the UART (H4/STP) and WiFi SDIO; FM has
+both analog audio outputs (AUROUT/AULOUT) and I2S; there is a 32.768 kHz
+XOSC32 and RTCCLK/RTCCLK_O pins; PMU_EN controls chip power.
+
+Firmware artifacts:
+
+- `firmwares.zip`: `WIFI_RAM_CODE`/`WIFI_RAM_CODE_E6`, the encrypted
+  MT6628 WiFi firmware (entropy 8.0, decrypted by the chip). Needed by
+  a future WiFi driver port.
+- `something.zip`: `something.dump`, a 4 MB memory image of combo
+  firmware (WiFi ROM built for mt6582). It contains the STP UART driver
+  (`uart.c`, `uart_dispatch.c`, `uart_vfifo.c`), HIF, GPS reroute, a BT
+  link-controller module and WiFi ROM. It is the only look inside the
+  chip firmware so far and is the reference for reversing the STP
+  flow-control behaviour behind the BT/FM halts.

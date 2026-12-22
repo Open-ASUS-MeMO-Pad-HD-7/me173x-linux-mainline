@@ -205,3 +205,12 @@ Firmware artifacts:
 - References to the strings are table-indexed (no direct PC-relative
   references), so locating the UART functions requires following the
   message table, not the strings.
+- Inband-reset magic (c0 01 c0 de 3e d1 a7 ef) is present at image
+  address 0x1a498, next to what looks like a command template table.
+- A repeating 0x40-byte table of WMT command templates (sleep
+  01 03 01 00 01, and 01 11 01 00 0x entries) starts around image
+  address 0x10a8fa: this is the firmware side of the PSM sleep/wake
+  protocol.
+- Next step: follow the table users (index-based access) to the PSM and
+  STP code, and compare its window/ack logic with the vendor host
+  driver.

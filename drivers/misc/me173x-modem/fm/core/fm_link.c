@@ -304,7 +304,14 @@ fm_s32 fm_event_parser(fm_s32(*rds_parser)(struct rds_rx_t*, fm_s32))
                 state = FM_TASK_RX_PARSER_PKT_PAYLOAD;
             } else {
                 state = FM_TASK_RX_PARSER_PKT_TYPE;
-                FM_EVENT_SEND(link_event->ln_event, (1 << opcode));
+                /* A tune ack without payload still means the tune
+                 * command completed.
+                 */
+                if (opcode == FM_TUNE_OPCODE)
+                    FM_EVENT_SEND(link_event->ln_event,
+                                  FLAG_TUNE | FLAG_TUNE_DONE);
+                else
+                    FM_EVENT_SEND(link_event->ln_event, (1 << opcode));
             }
 
             break;
@@ -314,7 +321,8 @@ fm_s32 fm_event_parser(fm_s32(*rds_parser)(struct rds_rx_t*, fm_s32))
             switch (opcode) {
             case FM_TUNE_OPCODE:
 
-                if ((length == 1) && (rx_buf[i] == 1)) {
+                /* This firmware acks a tune with an empty payload. */
+                if ((length == 0) || ((length == 1) && (rx_buf[i] == 1))) {
                     FM_EVENT_SEND(link_event->ln_event, FLAG_TUNE_DONE);
                 }
 

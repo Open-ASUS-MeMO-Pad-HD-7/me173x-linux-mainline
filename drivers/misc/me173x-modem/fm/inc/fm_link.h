@@ -166,7 +166,7 @@ struct fm_trace_fifo_t {
 #define I2C_WR_TIMEOUT          (3)
 #define EN_TIMEOUT              (10)
 #define RST_TIMEOUT             (3)
-#define TUNE_TIMEOUT            (3)
+#define TUNE_TIMEOUT              (10)
 #define SM_TUNE_TIMEOUT         (6)
 #define SEEK_TIMEOUT            (15)
 #define SCAN_TIMEOUT            (15) //usualy scan will cost 10 seconds 
@@ -176,10 +176,10 @@ struct fm_trace_fifo_t {
 #define MCUCLK_TIMEOUT          (3)
 #define MODEMCLK_TIMEOUT        (3)
 #define RDS_TX_TIMEOUT          (3)
-#define PATCH_TIMEOUT           (3)
-#define COEFF_TIMEOUT           (3)
-#define HWCOEFF_TIMEOUT         (3)
-#define ROM_TIMEOUT             (3)
+#define PATCH_TIMEOUT              (10)
+#define COEFF_TIMEOUT              (10)
+#define HWCOEFF_TIMEOUT              (10)
+#define ROM_TIMEOUT              (10)
 
 struct fm_link_event {
 	struct fm_flag_event *ln_event;

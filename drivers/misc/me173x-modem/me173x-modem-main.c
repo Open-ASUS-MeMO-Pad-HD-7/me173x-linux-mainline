@@ -3035,6 +3035,7 @@ extern void me173x_fm_stack_exit(void);
 extern int me173x_fm_powerup_tune(unsigned int freq100k);
 extern int me173x_fm_powerdown_bridge(void);
 extern int me173x_fm_rds_read(void __user *buf, unsigned int len);
+extern int me173x_fm_seek(unsigned int freq100k);
 extern int me173x_fm_reg_read(unsigned short addr, unsigned short *val);
 extern int me173x_fm_reg_write(unsigned short addr, unsigned short val);
 
@@ -3081,6 +3082,26 @@ static const struct kernel_param_ops me173x_fm_force_patch_ops = {
 };
 module_param_cb(fm_force_patch, &me173x_fm_force_patch_ops, &fm_force_patch, 0644);
 MODULE_PARM_DESC(fm_force_patch, "Force FM patch/coeff version (0 = from ROM)");
+
+static unsigned int fm_seek_freq;
+static int me173x_fm_seek_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int f;
+	int ret = kstrtouint(val, 0, &f);
+
+	if (ret)
+		return ret;
+	fm_seek_freq = f;
+	ret = me173x_fm_seek(f);
+	me173x_log("fm_seek %u ret=%d\n", f, ret);
+	return ret;
+}
+static const struct kernel_param_ops me173x_fm_seek_ops = {
+	.set = me173x_fm_seek_set,
+	.get = param_get_uint,
+};
+module_param_cb(fm_seek, &me173x_fm_seek_ops, &fm_seek_freq, 0644);
+MODULE_PARM_DESC(fm_seek, "Seek FM upwards from this frequency (100 kHz units)");
 
 static unsigned int fm_tune_freq;
 static int me173x_fm_tune_set(const char *val, const struct kernel_param *kp)

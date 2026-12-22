@@ -78,6 +78,28 @@ int me173x_fm_powerup_tune(unsigned int freq100k)
 	return ret;
 }
 
+int me173x_fm_seek(unsigned int freq100k)
+{
+	struct fm_seek_parm parm;
+	int ret;
+
+	if (!g_fm)
+		return -ENODEV;
+	ret = me173x_fm_powerup_tune(freq100k);
+	if (ret < 0)
+		return ret;
+	fm_memset(&parm, 0, sizeof(parm));
+	parm.band = FM_BAND_UE;
+	parm.space = FM_SPACE_100K;
+	parm.seekdir = FM_SEEK_UP;
+	parm.seekth = 0x20;
+	parm.freq = freq100k;
+	ret = fm_seek(g_fm, &parm);
+	WCN_DBG(FM_NTC | MAIN, "bridge seek %u -> %u ret=%d err=%d\n",
+		freq100k, parm.freq, ret, parm.err);
+	return ret;
+}
+
 int me173x_fm_rds_on(int on)
 {
 	if (!g_fm)

@@ -1116,6 +1116,8 @@ static void me173x_stp_tx_timeout_work(struct work_struct *work)
 	me173x_stp_timer_update(st);
 }
 
+static void me173x_bt_fix_features(struct sk_buff *skb);
+
 static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 {
 	g_stp_last_rx = jiffies;
@@ -1158,6 +1160,8 @@ static void me173x_stp_dispatch(u8 type, const u8 *data, unsigned int len)
 			return;
 		skb_put_data(skb, data + 1, len - 1);
 		bt_cb(skb)->pkt_type = data[0];
+		if (data[0] == HCI_EVENT_PKT)
+			me173x_bt_fix_features(skb);
 		hci_recv_frame(g_hci_dev, skb);	/* consumes skb */
 		break;
 	}
@@ -1920,6 +1924,106 @@ static int me173x_uart_wmt_xchg(struct device *dev,
 	return -ETIMEDOUT;
 }
 
+/* Vendor wmt_core_reg_rw_raw() read path: WMT register access, used by
+ * the stock driver to identify the chip (GEN_HVR/GEN_FVR/GEN_HCR).
+ */
+static int me173x_wmt_reg_read(struct device *dev,
+			       struct me173x_uart_stp *st,
+			       u32 offset, u32 *val)
+{
+	u8 cmd[20] = {
+		0x01, 0x08, 0x10, 0x00, 0x02, 0x01, 0x00, 0x01,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0xff, 0xff, 0xff, 0xff,
+	};
+	int ret;
+
+	cmd[8] = offset & 0xff;
+	cmd[9] = (offset >> 8) & 0xff;
+	cmd[10] = (offset >> 16) & 0xff;
+	cmd[11] = (offset >> 24) & 0xff;
+	ret = me173x_uart_wmt_xchg(dev, st, cmd, sizeof(cmd), NULL, 0, 2000);
+	if (ret < 0)
+		return ret;
+	if (g_wmt_last_len < 16 || g_wmt_last_evt[0] != 0x02 ||
+	    g_wmt_last_evt[1] != 0x08) {
+		me173x_log("WMT reg read %#x: bad event %d %*ph\n", offset,
+			   g_wmt_last_len,
+			   (int)min_t(unsigned int, g_wmt_last_len, 16),
+			   g_wmt_last_evt);
+		return -EIO;
+	}
+	*val = g_wmt_last_evt[12] | (g_wmt_last_evt[13] << 8) |
+	       (g_wmt_last_evt[14] << 16) | ((u32)g_wmt_last_evt[15] << 24);
+	return 0;
+}
+
+/* Vendor wmt_core wakeup step: after the baud switch the host sends a
+ * raw 0xFF byte (not an STP frame) and the chip answers with the WMT
+ * wakeup event.  Without it a sleeping chip swallows the next command:
+ * SET_STP was observed answered by the wakeup event itself, and the STP
+ * options stayed at the default 0x11.
+ */
+static int me173x_wmt_wakeup(void)
+{
+	static const u8 wake_evt[] = { 0x02, 0x03, 0x02, 0x00, 0x00, 0x03 };
+	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
+	struct me173x_stp_frame *stale, *tmp, *fr;
+	unsigned long flags;
+	int ret = -ETIMEDOUT;
+
+	if (!g_stp.uart)
+		return -ENODEV;
+
+	/* Drop events left over from earlier exchanges before sending,
+	 * so the wakeup answer cannot be flushed by mistake.
+	 */
+	spin_lock_irqsave(&g_wmt_rx_lock, flags);
+	list_for_each_entry_safe(stale, tmp, &g_wmt_rx_queue, list) {
+		list_del(&stale->list);
+		kfree(stale);
+	}
+	spin_unlock_irqrestore(&g_wmt_rx_lock, flags);
+
+	mutex_lock(&g_stp_tx_lock);
+	me173x_uart_putc(g_stp.uart, 0xff);
+	mutex_unlock(&g_stp_tx_lock);
+
+	while (time_before(jiffies, deadline)) {
+		fr = NULL;
+		spin_lock_irqsave(&g_wmt_rx_lock, flags);
+		if (!list_empty(&g_wmt_rx_queue)) {
+			fr = list_first_entry(&g_wmt_rx_queue,
+					      struct me173x_stp_frame, list);
+			list_del(&fr->list);
+		}
+		spin_unlock_irqrestore(&g_wmt_rx_lock, flags);
+		if (!fr) {
+			msleep(2);
+			continue;
+		}
+		g_wmt_last_len = fr->len;
+		memcpy(g_wmt_last_evt, fr->data,
+		       min_t(unsigned int, fr->len,
+			     sizeof(g_wmt_last_evt)));
+		if (fr->len == sizeof(wake_evt) &&
+		    !memcmp(fr->data, wake_evt, sizeof(wake_evt))) {
+			ret = 0;
+		} else {
+			me173x_log("WMT wakeup: unexpected evt %d %*ph\n",
+				   fr->len,
+				   (int)min_t(unsigned int, fr->len, 32),
+				   fr->data);
+			ret = -EIO;
+		}
+		kfree(fr);
+		break;
+	}
+	if (ret)
+		me173x_log("WMT wakeup failed %d\n", ret);
+	return ret;
+}
+
 static void me173x_uart_set_baud(void __iomem *uart, unsigned int baud)
 {
 	static const u16 fraction_L_mapping[] = {
@@ -2012,10 +2116,11 @@ static int me173x_uart_patch_download(struct device *dev,
 	static const u8 set_stp_cmd[] = {
 		0x01, 0x04, 0x05, 0x00, 0x03, 0xDF, 0x0E, 0x68, 0x01,
 	};
-	/* Observed on this firmware at 4 Mbaud (vendor header says
-	 * opcode 0x04; chip replies 0x03 with subtype 03).
+	/* Vendor header: opcode 0x04, subtype 0x03.  Earlier observations
+	 * of 0x02 0x03 ... were the wakeup event, which the chip sent
+	 * because it was asleep when SET_STP arrived.
 	 */
-	static const u8 set_stp_evt[] = { 0x02, 0x03, 0x02, 0x00, 0x00, 0x03 };
+	static const u8 set_stp_evt[] = { 0x02, 0x04, 0x02, 0x00, 0x00, 0x03 };
 	static const u8 query_stp_cmd[] = { 0x01, 0x04, 0x01, 0x00, 0x04 };
 	static const u8 query_stp_evt_uart[] = {
 		0x02, 0x04, 0x06, 0x00, 0x00, 0x04, 0xDF, 0x0E, 0x68, 0x01,
@@ -2041,6 +2146,20 @@ static int me173x_uart_patch_download(struct device *dev,
 	ret = me173x_stp_rx_start(uart);
 	if (ret)
 		return ret;
+
+	/* Stock wmt_core_init() reads the chip id and HW/FW version by
+	 * WMT register access before selecting the patch.
+	 */
+	{
+		u32 hw_ver = 0, fw_ver = 0, chip_id = 0;
+
+		if (!me173x_wmt_reg_read(dev, st, 0x80000000, &hw_ver) &&
+		    !me173x_wmt_reg_read(dev, st, 0x80000004, &fw_ver) &&
+		    !me173x_wmt_reg_read(dev, st, 0x80000008, &chip_id))
+			me173x_log("WMT chip: hw=0x%04x fw=0x%04x id=0x%04x\n",
+				   hw_ver & 0xffff, fw_ver & 0xffff,
+				   chip_id & 0xffff);
+	}
 
 	for (pi = 0; pi < ARRAY_SIZE(patch_names); pi++) {
 		const struct firmware *fw;
@@ -2180,6 +2299,37 @@ out_fw:
 	me173x_stp_reset_state(st);
 	me173x_log("UART patch: baud switched to %d\n", stp_baud);
 
+	/* Vendor wmt_core step 7: wake the chip with a raw 0xFF and read
+	 * the wakeup event, then confirm the baud rate (test-only).
+	 */
+	ret = me173x_wmt_wakeup();
+	if (ret < 0)
+		me173x_log("WMT wakeup failed %d (continuing)\n", ret);
+	me173x_uart_wmt_xchg(dev, st, query_baud_cmd,
+			    sizeof(query_baud_cmd),
+			    query_baud_evt_4m, sizeof(query_baud_evt_4m), 2000);
+
+	/* Vendor wmt_stp_init_coex(): ant mode from mt6628_ant_m1.cfg
+	 * (coex_wmt_ant_mode=1).
+	 */
+	{
+		static const u8 coex_cmd[] = {
+			0x01, 0x10, 0x02, 0x00, 0x01, 0x01,
+		};
+		static const u8 coex_evt[] = { 0x02, 0x10, 0x01, 0x00, 0x00 };
+
+		ret = me173x_uart_wmt_xchg(dev, st, coex_cmd,
+					   sizeof(coex_cmd), coex_evt,
+					   sizeof(coex_evt), 2000);
+		if (ret < 0)
+			me173x_log("WMT coex failed %d (continuing)\n", ret);
+	}
+
+	/* Vendor order: crystal trim before the STP mode switch. */
+	ret = me173x_crystal_trim(dev);
+	if (ret < 0)
+		me173x_log("crystal trim failed %d (continuing)\n", ret);
+
 	if (do_set_stp) {
 		ret = me173x_uart_wmt_xchg(dev, st, set_stp_cmd,
 					   sizeof(set_stp_cmd),
@@ -2203,9 +2353,6 @@ out_fw:
 	if (ret < 0)
 		return ret;
 	me173x_log("UART patch: STP UART mode set, chip ready\n");
-	ret = me173x_crystal_trim(dev);
-	if (ret < 0)
-		me173x_log("crystal trim failed %d (continuing)\n", ret);
 	WRITE_ONCE(g_stp.ack_auto_on, true);
 	return 0;
 }
@@ -2265,10 +2412,16 @@ static int combo_pmu = -1;
 module_param(combo_pmu, int, 0644);
 MODULE_PARM_DESC(combo_pmu, "Drive the MT6628 PMU enable GPIO (176) to this level");
 
+static bool g_wmt_func_state[4];	/* per WMTDRV_TYPE: last state sent */
+
 static void me173x_combo_reset(struct device *dev)
 {
 	void __iomem *gpio;
 
+	/* The chip loses all subsystem state on reset: forget what we
+	 * have sent so the next func_on is not skipped.
+	 */
+	memset(g_wmt_func_state, 0, sizeof(g_wmt_func_state));
 	gpio = ioremap(ME173X_GPIO_BASE, ME173X_GPIO_SIZE);
 	if (!gpio) {
 		me173x_log("combo reset: gpio ioremap failed\n");
@@ -2726,9 +2879,25 @@ static int me173x_wmt_func_ctrl(u8 drv_type, bool on)
 {
 	static const u8 evt[5] = { 0x02, 0x06, 0x01, 0x00, 0x00 };
 	u8 cmd[6] = { 0x01, 0x06, 0x02, 0x00, drv_type, on ? 1 : 0 };
+	int ret;
 
-	return me173x_uart_wmt_xchg(NULL, &g_stp, cmd, sizeof(cmd),
-				    evt, sizeof(evt), 2000);
+	/* Vendor wmt_lib keeps the per-subsystem state and does not
+	 * resend func on/off for an unchanged state.  Sending BT func on
+	 * twice makes this firmware raise an exception (itype/eva dump
+	 * on the info channel), so mirror that behaviour.
+	 */
+	if (drv_type < ARRAY_SIZE(g_wmt_func_state) &&
+	    g_wmt_func_state[drv_type] == on) {
+		me173x_log("WMT func %u %s: already %s, skipped\n",
+			   drv_type, on ? "on" : "off", on ? "on" : "off");
+		return 0;
+	}
+
+	ret = me173x_uart_wmt_xchg(NULL, &g_stp, cmd, sizeof(cmd),
+				  evt, sizeof(evt), 2000);
+	if (!ret && drv_type < ARRAY_SIZE(g_wmt_func_state))
+		g_wmt_func_state[drv_type] = on;
+	return ret;
 }
 
 static int open_resync;
@@ -2801,9 +2970,27 @@ static int me173x_bt_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 
 static int me173x_bt_setup(struct hci_dev *hdev)
 {
+	/* BlueAngel starts with Read Local Version / Read Buffer Size
+	 * instead of Reset.  Probe them first to see whether the core is
+	 * alive before the Reset that the HCI core sends anyway.
+	 */
+	static const u16 probe_ops[] = { 0x1001, 0x1005 };
 	struct sk_buff *skb;
 	int ret;
+	unsigned int i;
 
+	for (i = 0; i < ARRAY_SIZE(probe_ops); i++) {
+		skb = __hci_cmd_sync(hdev, probe_ops[i], 0, NULL, 2000);
+		if (IS_ERR(skb)) {
+			ret = PTR_ERR(skb);
+			bt_dev_err(hdev, "probe opcode %#06x failed (%d)",
+				   probe_ops[i], ret);
+			return ret;
+		}
+		bt_dev_info(hdev, "probe opcode %#06x ok len %u",
+			    probe_ops[i], skb->len);
+		kfree_skb(skb);
+	}
 	skb = __hci_cmd_sync(hdev, HCI_OP_RESET, 0, NULL, HCI_INIT_TIMEOUT);
 	if (IS_ERR(skb)) {
 		ret = PTR_ERR(skb);
@@ -2815,11 +3002,93 @@ static int me173x_bt_setup(struct hci_dev *hdev)
 	return 0;
 }
 
+/* The MT6628 BT firmware crashes on some HCI init commands (the LE
+ * setup among them: the chip goes silent on Write LE Host Support).
+ * Dropping the command and answering with a synthetic Command
+ * Complete keeps the HCI core's init sequence going.
+ */
+static bool me173x_bt_cmd_blocked(u16 opcode)
+{
+	switch (opcode) {
+	case 0x0c56:	/* Write LE Host Support */
+		return true;
+	default:
+		return false;
+	}
+}
+
+static void me173x_hci_cmd_complete(struct hci_dev *hdev, u16 opcode)
+{
+	struct sk_buff *skb = bt_skb_alloc(6, GFP_ATOMIC);
+	u8 *p;
+
+	if (!skb)
+		return;
+	p = skb_put(skb, 6);
+	p[0] = 0x0e;		/* Command Complete */
+	p[1] = 0x04;		/* plen: ncmd + opcode + status */
+	p[2] = 0x01;		/* num_hci_cmd_packets */
+	p[3] = opcode & 0xff;
+	p[4] = opcode >> 8;
+	p[5] = 0x00;		/* status: success */
+	bt_cb(skb)->pkt_type = HCI_EVENT_PKT;
+	hci_recv_frame(hdev, skb);
+}
+
+/* The firmware also crashes on LE controller commands (e.g. LE Set
+ * Advertising Parameters during discovery), and the vendor Android
+ * stack never used LE.  Clear the LE capability bit in the feature
+ * responses so the HCI core does not enable LE at all.
+ */
+#define ME173X_LMP_LE 0x40	/* features[0] byte 4, bit 6 */
+
+static void me173x_bt_fix_features(struct sk_buff *skb)
+{
+	u8 *p = skb->data;
+	unsigned int len = skb->len;
+	u16 opcode;
+
+	if (len < 6 || p[0] != 0x0e)	/* HCI Command Complete */
+		return;
+	opcode = p[3] | (p[4] << 8);
+	if (opcode == 0x1003 && len >= 14 && p[5] == 0) {
+		/* status, features[8] */
+		p[6 + 4] &= ~ME173X_LMP_LE;
+		me173x_log("BT filter: LE bit cleared in local features\n");
+	} else if (opcode == 0x1004 && len >= 16 && p[5] == 0 &&
+		   p[6] == 0) {
+		/* status, page, max_page, features[8] */
+		p[8 + 4] &= ~ME173X_LMP_LE;
+		me173x_log("BT filter: LE bit cleared in extended features p0\n");
+	}
+}
+
 static int me173x_bt_send(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	u8 type = hci_skb_pkt_type(skb);
-	u8 *payload = kmalloc(skb->len + 1, GFP_KERNEL);
+	u8 *payload;
 	int ret = 0;
+
+	if (type == HCI_COMMAND_PKT && skb->len >= 2) {
+		u16 opcode = skb->data[0] | (skb->data[1] << 8);
+
+		if (me173x_bt_cmd_blocked(opcode)) {
+			me173x_log("BT filter: opcode %#06x dropped, ack synthesized\n",
+				   opcode);
+			me173x_hci_cmd_complete(hdev, opcode);
+			kfree_skb(skb);
+			return 0;
+		}
+		/* Inquiry with num_rsp=0 (unlimited) crashes this
+		 * firmware; request a bounded number of responses.
+		 */
+		if (opcode == 0x0401 && skb->len >= 8 && skb->data[7] == 0) {
+			me173x_log("BT filter: inquiry num_rsp 0 -> 8\n");
+			skb->data[7] = 8;
+		}
+	}
+
+	payload = kmalloc(skb->len + 1, GFP_KERNEL);
 
 	if (!payload) {
 		kfree_skb(skb);

@@ -327,9 +327,15 @@ static fm_s32 mt6628_get_rom_version(void)
     return (fm_s32)tmp;
 }
 
+int me173x_fm_force_patch;
+
 static fm_s32 mt6628_get_patch_path(fm_s32 ver, const fm_s8 **ppath)
 {
     fm_s32 i;
+
+    if (me173x_fm_force_patch)
+        ver = me173x_fm_force_patch;
+
     fm_s32 max = sizeof(mt6628_patch_tbl) / sizeof(mt6628_patch_tbl[0]);
 
     //check if the ROM version is defined or not
@@ -360,6 +366,10 @@ static fm_s32 mt6628_get_patch_path(fm_s32 ver, const fm_s8 **ppath)
 static fm_s32 mt6628_get_coeff_path(fm_s32 ver, const fm_s8 **ppath)
 {
     fm_s32 i;
+
+    if (me173x_fm_force_patch)
+        ver = me173x_fm_force_patch;
+
     fm_s32 max = sizeof(mt6628_patch_tbl) / sizeof(mt6628_patch_tbl[0]);
 
     //check if the ROM version is defined or not

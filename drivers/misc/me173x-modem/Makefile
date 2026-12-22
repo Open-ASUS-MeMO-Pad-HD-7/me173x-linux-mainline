@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 obj-$(CONFIG_ME173X_MODEM) += me173x-modem.o
 
-subdir-ccflags-y += -DMT6628_FM -I$(src)/fm/inc -I$(src)/fm/mt6628/inc \
+subdir-ccflags-y += -DMT6628_FM -DFM_DIGITAL_INPUT -I$(src)/fm/inc -I$(src)/fm/mt6628/inc \
 		   -I$(src)/fm/cust/mt6628 -I$(src)/fm/private/inc
 
 me173x-modem-y := me173x-modem-main.o

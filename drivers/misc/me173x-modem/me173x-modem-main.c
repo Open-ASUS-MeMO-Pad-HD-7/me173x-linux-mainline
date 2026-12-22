@@ -2034,6 +2034,7 @@ static int me173x_uart_patch_download(struct device *dev,
 	 * answer QUERY_BAUD/SET_BAUD (those are firmware commands);
 	 * it accepts PATCH_ADDRESS directly, so download at 115200.
 	 */
+	/* RTC 32k to the combo is exported by the MSDC driver. */
 	me173x_combo_reset(dev);
 	mdelay(200);
 	me173x_uart_set_baud(uart, 115200);
@@ -3061,6 +3062,25 @@ static const struct kernel_param_ops me173x_fm_reg_ops = {
 module_param_cb(fm_reg, &me173x_fm_reg_ops, &fm_reg, 0644);
 MODULE_PARM_DESC(fm_reg, "Read (addr) or write (addr:value) an FM register");
 
+extern int me173x_fm_force_patch;
+static int fm_force_patch;
+static int me173x_fm_force_patch_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = kstrtoint(val, 0, &fm_force_patch);
+
+	if (ret)
+		return ret;
+	me173x_fm_force_patch = fm_force_patch;
+	me173x_log("fm force patch = %d\n", fm_force_patch);
+	return 0;
+}
+static const struct kernel_param_ops me173x_fm_force_patch_ops = {
+	.set = me173x_fm_force_patch_set,
+	.get = param_get_int,
+};
+module_param_cb(fm_force_patch, &me173x_fm_force_patch_ops, &fm_force_patch, 0644);
+MODULE_PARM_DESC(fm_force_patch, "Force FM patch/coeff version (0 = from ROM)");
+
 static unsigned int fm_tune_freq;
 static int me173x_fm_tune_set(const char *val, const struct kernel_param *kp)
 {
@@ -3176,6 +3196,15 @@ static const struct v4l2_file_operations me173x_fm_fops = {
 	.release = me173x_fm_release,
 	.unlocked_ioctl = video_ioctl2,
 };
+
+/* Stock mt_combo_audio_ctrl() routes the combo FM I2S to the codec via
+ * the audio machine driver.  We only note the request for now.
+ */
+int mt_combo_audio_ctrl(int state)
+{
+	me173x_log("combo audio ctrl state=%d\n", state);
+	return 0;
+}
 
 static int me173x_fm_probe_pci(struct pci_dev *pdev)
 {

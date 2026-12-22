@@ -1,4 +1,9 @@
 #ifndef __FM_INTERFACE_H__
+/* Mainline audio routing for the combo FM I2S path. */
+#ifdef FM_DIGITAL_INPUT
+#define COMBO_AUDIO_STATE_2 2
+extern int mt_combo_audio_ctrl(int state);
+#endif
 #define __FM_INTERFACE_H__
 
 #include <linux/cdev.h>

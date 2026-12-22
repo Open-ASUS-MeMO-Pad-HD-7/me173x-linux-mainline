@@ -190,3 +190,18 @@ Firmware artifacts:
   link-controller module and WiFi ROM. It is the only look inside the
   chip firmware so far and is the reference for reversing the STP
   flow-control behaviour behind the BT/FM halts.
+
+## Combo firmware dump (something.dump) - first findings
+
+- Image base: 0x62e0 (derived from the string-pointer table; all
+  pointers resolve consistently).
+- String-pointer table around file offset 0x14b38 references module
+  names: driver/uart.c, driver/uart_dispatch.c, driver/uart_vfifo.c,
+  driver/hif.c, driver/hif_drv.c, driver/dma.c, driver/gps_reroute.c,
+  "GPS NODATA handler".
+- Code regions (ARM/Thumb mixed) at 0x010000, 0x060000-0x080000 and the
+  strided 0x200000+ areas; the 0x10000-0x20000 region holds the UART/HIF
+  string table and data.
+- References to the strings are table-indexed (no direct PC-relative
+  references), so locating the UART functions requires following the
+  message table, not the strings.

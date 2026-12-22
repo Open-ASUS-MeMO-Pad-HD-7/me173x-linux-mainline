@@ -100,6 +100,30 @@ int me173x_fm_seek(unsigned int freq100k)
 	return ret;
 }
 
+int me173x_fm_set_mute(int mute)
+{
+	if (!g_fm)
+		return -ENODEV;
+	return fm_mute(g_fm, mute ? 1 : 0);
+}
+
+int me173x_fm_set_mono(int mono)
+{
+	if (!g_fm)
+		return -ENODEV;
+	return fm_monostereo_set(g_fm, mono ? 1 : 0);
+}
+
+int me173x_fm_get_mono(void)
+{
+	fm_u16 ms = 0;
+
+	if (!g_fm)
+		return -ENODEV;
+	fm_monostereo_get(g_fm, &ms);
+	return ms;
+}
+
 int me173x_fm_rds_on(int on)
 {
 	if (!g_fm)

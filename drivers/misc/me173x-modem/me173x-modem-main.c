@@ -3036,6 +3036,9 @@ extern int me173x_fm_powerup_tune(unsigned int freq100k);
 extern int me173x_fm_powerdown_bridge(void);
 extern int me173x_fm_rds_read(void __user *buf, unsigned int len);
 extern int me173x_fm_seek(unsigned int freq100k);
+extern int me173x_fm_set_mute(int mute);
+extern int me173x_fm_set_mono(int mono);
+extern int me173x_fm_get_mono(void);
 extern int me173x_fm_reg_read(unsigned short addr, unsigned short *val);
 extern int me173x_fm_reg_write(unsigned short addr, unsigned short val);
 
@@ -3103,6 +3106,42 @@ static const struct kernel_param_ops me173x_fm_seek_ops = {
 module_param_cb(fm_seek, &me173x_fm_seek_ops, &fm_seek_freq, 0644);
 MODULE_PARM_DESC(fm_seek, "Seek FM upwards from this frequency (100 kHz units)");
 
+static int fm_mute;
+static int me173x_fm_mute_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = kstrtoint(val, 0, &fm_mute);
+
+	if (ret)
+		return ret;
+	ret = me173x_fm_set_mute(fm_mute);
+	me173x_log("fm_mute %d ret=%d\n", fm_mute, ret);
+	return ret;
+}
+static const struct kernel_param_ops me173x_fm_mute_ops = {
+	.set = me173x_fm_mute_set,
+	.get = param_get_int,
+};
+module_param_cb(fm_mute, &me173x_fm_mute_ops, &fm_mute, 0644);
+MODULE_PARM_DESC(fm_mute, "Mute (1) or unmute (0) FM audio");
+
+static int fm_mono;
+static int me173x_fm_mono_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = kstrtoint(val, 0, &fm_mono);
+
+	if (ret)
+		return ret;
+	ret = me173x_fm_set_mono(fm_mono);
+	me173x_log("fm_mono %d ret=%d\n", fm_mono, ret);
+	return ret;
+}
+static const struct kernel_param_ops me173x_fm_mono_ops = {
+	.set = me173x_fm_mono_set,
+	.get = param_get_int,
+};
+module_param_cb(fm_mono, &me173x_fm_mono_ops, &fm_mono, 0644);
+MODULE_PARM_DESC(fm_mono, "Force mono (1) or stereo (0) FM reception");
+
 static unsigned int fm_tune_freq;
 static int me173x_fm_tune_set(const char *val, const struct kernel_param *kp)
 {
@@ -3156,6 +3195,13 @@ static int me173x_fm_g_tuner(struct file *file, void *priv,
 	t->rangehigh = ME173X_FM_FREQ_MAX;
 	t->rxsubchans = V4L2_TUNER_SUB_MONO | V4L2_TUNER_SUB_STEREO;
 	t->audmode = g_fm_audmode;
+	{
+		int ms = me173x_fm_get_mono();
+
+		if (ms >= 0)
+			t->audmode = ms ? V4L2_TUNER_MODE_MONO :
+					 V4L2_TUNER_MODE_STEREO;
+	}
 	t->signal = 0xffff;	/* TODO(fm): read RSSI from the chip */
 	return 0;
 }
@@ -3166,7 +3212,7 @@ static int me173x_fm_s_tuner(struct file *file, void *priv,
 	if (t->index)
 		return -EINVAL;
 	g_fm_audmode = t->audmode;
-	/* TODO(fm): send audio-mode command over STP type 1 */
+	me173x_fm_set_mono(t->audmode == V4L2_TUNER_MODE_MONO);
 	return 0;
 }
 

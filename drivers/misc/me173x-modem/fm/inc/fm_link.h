@@ -164,7 +164,7 @@ struct fm_trace_fifo_t {
 #define FSPI_WR_TIMEOUT         (3)
 #define I2C_RD_TIMEOUT          (3)
 #define I2C_WR_TIMEOUT          (3)
-#define EN_TIMEOUT              (3)
+#define EN_TIMEOUT              (10)
 #define RST_TIMEOUT             (3)
 #define TUNE_TIMEOUT            (3)
 #define SM_TUNE_TIMEOUT         (6)
